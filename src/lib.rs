@@ -408,6 +408,7 @@ struct Config {
     headers_only_sync: bool,
     max_event_queue_size: usize,
     distinct_groups: bool,
+    filter_quorum: Option<u8>,
 }
 
 impl Default for Config {
@@ -424,6 +425,7 @@ impl Default for Config {
             headers_only_sync: Default::default(),
             max_event_queue_size: MIN_EVENT_QUEUE_SIZE,
             distinct_groups: false,
+            filter_quorum: None,
         }
     }
 }
