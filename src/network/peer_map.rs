@@ -3,6 +3,7 @@ use std::{
     fmt::Debug,
     net::{IpAddr, Ipv4Addr},
     sync::Arc,
+    time::Duration,
 };
 
 use addrman::Record;
@@ -18,6 +19,7 @@ use tokio::{
         Mutex,
     },
     task::JoinHandle,
+    time::Instant,
 };
 
 use crate::{
@@ -84,11 +86,17 @@ enum GossipSubscriptionStatus {
     Unsubscribed,
 }
 
+/// How long a disconnected or unreachable trusted peer waits before it is tried again.
+const TRUSTED_RETRY: Duration = Duration::from_secs(5);
+
 // The `PeerMap` manages connections with peers, adds and bans peers, and manages the peer database
 #[derive(Debug)]
 pub(crate) struct PeerMap {
     pub(crate) tx_queue: Arc<Mutex<BroadcastQueue>>,
     pub(crate) whitelist_only: bool,
+    // Every trusted peer ever configured, for retries; the whitelist itself is consumed.
+    trusted: Vec<TrustedPeer>,
+    last_trusted_retry: Instant,
     current_id: PeerId,
     network: Network,
     block_type: BlockType,
@@ -117,6 +125,8 @@ impl PeerMap {
         Self {
             tx_queue: Arc::new(Mutex::new(BroadcastQueue::new())),
             whitelist_only,
+            trusted: whitelist.clone(),
+            last_trusted_retry: Instant::now(),
             current_id: PeerId(0),
             network,
             block_type,
@@ -146,7 +156,35 @@ impl PeerMap {
 
     // Add a new trusted peer to the whitelist
     pub fn add_trusted_peer(&mut self, peer: TrustedPeer) {
+        self.trusted.push(peer.clone());
         self.whitelist.push(peer);
+    }
+
+    // Trusted peers that are not connected go back on the whitelist every
+    // `TRUSTED_RETRY`, so one that dropped or was unreachable is tried again
+    // instead of being given up on after its first turn.
+    fn requeue_trusted(&mut self) {
+        if self.last_trusted_retry.elapsed() < TRUSTED_RETRY {
+            return;
+        }
+        self.last_trusted_retry = Instant::now();
+        let connected: Vec<(AddrV2, u16)> = self
+            .map
+            .values()
+            .filter(|peer| !peer.handle.is_finished())
+            .map(|peer| peer.record.network_addr())
+            .collect();
+        for t in &self.trusted {
+            let port = t.port.unwrap_or(default_port_from_network(&self.network));
+            let live = match &t.address {
+                TrustedPeerInner::Addr(a) => connected.contains(&(a.clone(), port)),
+                // A hostname is resolved at connection time; try it again.
+                TrustedPeerInner::Hostname(_) => false,
+            };
+            if !live {
+                self.whitelist.push(t.clone());
+            }
+        }
     }
 
     pub async fn dispatch(&mut self, loaded_peer: Record) -> Result<(), PeerError> {
@@ -371,6 +409,7 @@ impl PeerMap {
             return Some(Record::new(addr, port, peer.known_services, &LOCAL_HOST));
         }
         if self.whitelist_only {
+            self.requeue_trusted();
             return None;
         }
         let connected: Vec<(AddrV2, u16)> = self
@@ -483,5 +522,62 @@ impl PeerMap {
                 .is_none_or(|peer| peer.handle.is_finished()),
             GossipSubscriptionStatus::Unsubscribed => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use bitcoin::Network;
+    use tokio::sync::mpsc;
+
+    use super::{PeerMap, TRUSTED_RETRY};
+    use crate::network::{ConnectionType, PeerTimeoutConfig};
+    use crate::{BlockType, Dialog, TrustedPeer};
+
+    fn peer_map(trusted: Vec<TrustedPeer>, whitelist_only: bool) -> PeerMap {
+        let (mtx, _mrx) = mpsc::channel(8);
+        let (info_tx, _) = mpsc::channel(8);
+        let (warn_tx, _) = mpsc::channel(8);
+        let (event_tx, _) = mpsc::unbounded_channel();
+        PeerMap::new(
+            mtx,
+            Network::Regtest,
+            BlockType::Legacy,
+            trusted,
+            whitelist_only,
+            Arc::new(Dialog::new(info_tx, warn_tx, event_tx)),
+            ConnectionType::ClearNet,
+            PeerTimeoutConfig::default(),
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_exhausted_whitelist_offers_its_peers_again_after_a_delay() {
+        let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 18444));
+        let mut map = peer_map(vec![TrustedPeer::from_socket_addr(addr)], true);
+        let first = map.next_peer().await.expect("the configured peer");
+        assert_eq!(first.network_addr().1, 18444);
+        // The list is consumed; nothing is offered until the retry delay passes.
+        assert!(map.next_peer().await.is_none());
+        tokio::time::advance(TRUSTED_RETRY + Duration::from_millis(1)).await;
+        // The first call after the delay requeues, the next one offers it again.
+        assert!(map.next_peer().await.is_none());
+        let again = map.next_peer().await.expect("the trusted peer again");
+        assert_eq!(again.network_addr(), first.network_addr());
+    }
+
+    #[tokio::test]
+    async fn a_peer_added_later_counts_as_trusted() {
+        let mut map = peer_map(Vec::new(), true);
+        assert!(map.next_peer().await.is_none());
+        let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 7), 8333));
+        map.add_trusted_peer(TrustedPeer::from_socket_addr(addr));
+        let record = map.next_peer().await.expect("the added peer");
+        assert_eq!(record.network_addr().1, 8333);
+        assert_eq!(map.trusted.len(), 1);
     }
 }

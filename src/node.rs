@@ -329,11 +329,13 @@ impl Node {
                 connected: live,
                 required,
             });
-            let address = self
-                .peer_map
-                .next_peer()
-                .await
-                .ok_or(NodeError::NoReachablePeers)?;
+            // With a whitelist only, an exhausted list is a wait, not an end:
+            // the trusted peers are tried again after a delay.
+            let address = match self.peer_map.next_peer().await {
+                Some(address) => address,
+                None if self.peer_map.whitelist_only => return Ok(()),
+                None => return Err(NodeError::NoReachablePeers),
+            };
             if self.peer_map.dispatch(address).await.is_err() {
                 self.dialog.send_warning(Warning::CouldNotConnect);
             }
