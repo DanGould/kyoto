@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use bitcoin::p2p::address::AddrV2;
+use bitcoin::p2p::address::{AddrV2, AddrV2Message};
 use bitcoin::p2p::ServiceFlags;
 use bitcoin::{block::Header, p2p::message_network::RejectReason, BlockHash, FeeRate, Wtxid};
 use bitcoin::{Block, Transaction};
@@ -65,6 +65,10 @@ pub enum Event {
     /// The client may know the scripts of the block's inputs and answer with
     /// [`Requester::settle_filter_dispute`](crate::Requester::settle_filter_dispute).
     FilterDispute(FilterDispute),
+    /// Addresses a peer gossiped, as received. The node keeps the ones that serve compact
+    /// block filters for its own connections; a client that opens connections of its own, for
+    /// instance to announce a transaction from a fresh one, may draw on all of them.
+    PeerAddresses(Vec<AddrV2Message>),
 }
 
 /// A filter-header disagreement the node could not settle from the block's outputs alone.

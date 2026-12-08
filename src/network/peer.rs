@@ -237,8 +237,16 @@ impl Peer {
                 Ok(())
             }
             ReaderMessage::Addr(addrs) => {
+                // The client sees every address; the book keeps those that can serve
+                // this node's filter and block requests.
+                self.dialog
+                    .send_event(crate::Event::PeerAddresses(addrs.clone()));
+                let serving = addrs.into_iter().filter(|a| {
+                    a.services.has(ServiceFlags::COMPACT_FILTERS)
+                        && a.services.has(ServiceFlags::NETWORK)
+                });
                 let mut db_lock = self.db.lock().await;
-                db_lock.add_gossiped(addrs.into_iter(), &self.source.network_addr().0);
+                db_lock.add_gossiped(serving, &self.source.network_addr().0);
                 Ok(())
             }
             ReaderMessage::Headers(headers) => {
@@ -596,6 +604,65 @@ mod tests {
             NetworkMessage::Tx(transaction) => Some(transaction),
             other => panic!("unexpected message {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn gossiped_addresses_reach_the_client_whole_and_the_book_filtered() {
+        let (to_node, _node_rx) = mpsc::channel(8);
+        let (_to_peer, from_node) = mpsc::channel(8);
+        let (info_tx, _info_rx) = mpsc::channel(8);
+        let (warn_tx, _warn_rx) = mpsc::channel(8);
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let address = AddrV2::Ipv4(std::net::Ipv4Addr::LOCALHOST);
+        let mut peer = Peer::new(
+            PeerId(1),
+            Record::new_from_addrv2_source(address.clone(), 18444, ServiceFlags::NONE, &address),
+            Network::Regtest,
+            BlockType::Witness,
+            RelayPolicy::BlocksOnly,
+            to_node,
+            from_node,
+            Arc::new(Dialog::new(info_tx, warn_tx, event_tx)),
+            Arc::new(Mutex::new(AddressBook::new())),
+            PeerTimeoutConfig::default(),
+            Arc::new(Mutex::new(BroadcastQueue::new())),
+        );
+        let serving = bitcoin::p2p::address::AddrV2Message {
+            time: 0,
+            services: ServiceFlags::NETWORK | ServiceFlags::COMPACT_FILTERS,
+            addr: AddrV2::Ipv4(std::net::Ipv4Addr::new(10, 0, 0, 1)),
+            port: 8333,
+        };
+        let plain = bitcoin::p2p::address::AddrV2Message {
+            time: 0,
+            services: ServiceFlags::NETWORK,
+            addr: AddrV2::Ipv4(std::net::Ipv4Addr::new(10, 0, 0, 2)),
+            port: 8333,
+        };
+        let mut generator = MessageGenerator {
+            network: Network::Regtest,
+            transport: Transport::V1,
+            block_type: BlockType::Witness,
+        };
+        peer.handle_peer_message(
+            ReaderMessage::Addr(vec![serving.clone(), plain.clone()]),
+            &mut tokio::io::sink(),
+            &mut generator,
+        )
+        .await
+        .unwrap();
+        match event_rx.try_recv().unwrap() {
+            crate::Event::PeerAddresses(all) => {
+                assert_eq!(all.len(), 2);
+                assert_eq!(all[1].addr, plain.addr);
+            }
+            other => panic!("unexpected event {other:?}"),
+        }
+        let book = peer.db.lock().await;
+        let kept = Record::new_from_addrv2_source(serving.addr, 8333, serving.services, &address);
+        let dropped = Record::new_from_addrv2_source(plain.addr, 8333, plain.services, &address);
+        assert_eq!(book.new.count(&kept), 1);
+        assert_eq!(book.new.count(&dropped), 0);
     }
 
     #[tokio::test]
