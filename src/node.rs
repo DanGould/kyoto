@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -52,6 +52,9 @@ pub(crate) const WTXID_VERSION: u32 = 70016;
 const LOOP_TIMEOUT: Duration = Duration::from_millis(10);
 /// How long the client has to answer a [`Event::FilterDispute`] before the quorum rule decides.
 const CLIENT_VERDICT_TIMEOUT: Duration = Duration::from_secs(20);
+/// Blocks of recent disputes remembered, so a filter that answers a request of a dispute already
+/// moved or settled is recognised as late evidence, not as an unrequested filter.
+const RECENT_DISPUTES: usize = 8;
 
 /// A filter-header disagreement being settled: the block at the first height the
 /// candidates differ on, and each candidate's filter for it.
@@ -61,7 +64,8 @@ struct Dispute {
     block_hash: BlockHash,
     block: Option<Block>,
     filters: HashMap<PeerId, Vec<u8>>,
-    opened: Instant,
+    /// When filters were last requested; the wait for answers counts from here.
+    asked: Instant,
     phase: DisputePhase,
     // Keeps the block request's channel alive until the block is in.
     _block_rx: oneshot::Receiver<Result<IndexedBlock, FetchBlockError>>,
@@ -118,6 +122,7 @@ pub struct Node {
     headers_only_sync: bool,
     filter_downloads: FilterDownloads,
     dispute: Option<Dispute>,
+    recent_disputes: VecDeque<BlockHash>,
 }
 
 impl Node {
@@ -188,6 +193,7 @@ impl Node {
                 headers_only_sync,
                 filter_downloads: Default::default(),
                 dispute: None,
+                recent_disputes: VecDeque::new(),
             },
             client,
         )
@@ -601,7 +607,7 @@ impl Node {
                         .send_info(Info::NewChainHeight(self.chain.header_chain.height()));
                     self.block_queue.remove(&reorgs);
                     // The disputed request is gone with the chain it was about.
-                    self.dispute = None;
+                    self.close_dispute();
                 }
             },
             Err(e) => {
@@ -626,7 +632,7 @@ impl Node {
             Ok(potential_message) => match potential_message {
                 CFHeaderChanges::AddedToQueue => None,
                 CFHeaderChanges::Extended => {
-                    self.dispute = None;
+                    self.close_dispute();
                     self.next_stateful_message()
                 }
                 CFHeaderChanges::Disputed { height, block_hash } => {
@@ -668,6 +674,14 @@ impl Node {
                 dispute.filters.insert(peer_id, filter.filter);
                 return None;
             }
+        }
+        // One answering a dispute that has since moved or settled is late
+        // evidence; without this it would look unrequested and cost the peer
+        // its connection.
+        if self.recent_disputes.contains(&filter.block_hash)
+            && !self.chain.has_filter_commitment(filter.block_hash)
+        {
+            return None;
         }
         match self.chain.sync_filter(filter) {
             Ok(potential_message) => {
@@ -788,7 +802,7 @@ impl Node {
             .as_ref()
             .is_some_and(|d| d.block_hash != block_hash)
         {
-            self.dispute = None;
+            self.close_dispute();
         }
         if self.dispute.is_none() {
             let (tx, rx) = oneshot::channel();
@@ -799,7 +813,7 @@ impl Node {
                 block_hash,
                 block: None,
                 filters: HashMap::new(),
-                opened: Instant::now(),
+                asked: Instant::now(),
                 phase: DisputePhase::Collecting,
                 _block_rx: rx,
             });
@@ -821,11 +835,27 @@ impl Node {
             .iter()
             .filter_map(|c| c.peers.first().map(|(id, _)| *id))
             .collect();
+        let mut sent = false;
         for id in peers {
             if !dispute.filters.contains_key(&id) {
                 self.peer_map
                     .send_message(id, MainThreadMessage::GetFilters(request.clone()));
+                sent = true;
             }
+        }
+        if sent {
+            dispute.asked = Instant::now();
+        }
+    }
+
+    // End the dispute and remember its block, so a filter still on its way for it is
+    // recognised as late evidence rather than an unrequested message.
+    fn close_dispute(&mut self) {
+        if let Some(d) = self.dispute.take() {
+            if self.recent_disputes.len() >= RECENT_DISPUTES {
+                self.recent_disputes.pop_front();
+            }
+            self.recent_disputes.push_back(d.block_hash);
         }
     }
 
@@ -837,7 +867,7 @@ impl Node {
         };
         if self.chain.candidates().is_empty() {
             // The request moved on (new tip) and took the candidates with it.
-            self.dispute = None;
+            self.close_dispute();
             return;
         }
         let timeout = self.block_queue.response_timeout() * 2;
@@ -851,7 +881,7 @@ impl Node {
                         .iter()
                         .any(|(id, _)| dispute.filters.contains_key(id))
                 });
-                if !answered && dispute.opened.elapsed() < timeout {
+                if !answered && dispute.asked.elapsed() < timeout {
                     return;
                 }
                 self.judge_by_block(&block).await;
@@ -878,7 +908,7 @@ impl Node {
         };
         let (height, block_hash) = (dispute.height, dispute.block_hash);
         let Some(start) = self.chain.request_start_height() else {
-            self.dispute = None;
+            self.close_dispute();
             return;
         };
         let index = (height - start) as usize;
@@ -953,14 +983,14 @@ impl Node {
         let (height, block_hash) = (dispute.height, dispute.block_hash);
         match self.chain.candidates().len() {
             0 => {
-                self.dispute = None;
+                self.close_dispute();
                 self.dialog.send_info(Info::FilterDisputeSettled(height));
                 if let Some(message) = self.next_stateful_message() {
                     self.peer_map.broadcast(message);
                 }
             }
             1 => {
-                self.dispute = None;
+                self.close_dispute();
                 self.dialog.send_info(Info::FilterDisputeSettled(height));
                 if let CFHeaderChanges::Extended = self.chain.evaluate_candidates() {
                     if let Some(message) = self.next_stateful_message() {
@@ -970,7 +1000,7 @@ impl Node {
             }
             _ => {
                 let Some(block) = dispute.block.clone() else {
-                    self.dispute = None;
+                    self.close_dispute();
                     return;
                 };
                 let candidates: Vec<FilterCandidate> = self
@@ -1052,7 +1082,7 @@ impl Node {
                     })
                     .collect();
                 self.drop_candidates(&losers, &reasons, height).await;
-                self.dispute = None;
+                self.close_dispute();
                 self.dialog.send_info(Info::FilterDisputeSettled(height));
                 if let CFHeaderChanges::Extended = self.chain.evaluate_candidates() {
                     if let Some(message) = self.next_stateful_message() {

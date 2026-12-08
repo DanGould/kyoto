@@ -305,6 +305,11 @@ impl Chain {
         self.request_state.agreement_state
     }
 
+    /// Whether a filter header has been agreed for this block.
+    pub(crate) fn has_filter_commitment(&self, hash: BlockHash) -> bool {
+        self.header_chain.filter_commitment(hash).is_some()
+    }
+
     /// Start height of the current filter header request.
     pub(crate) fn request_start_height(&self) -> Option<u32> {
         self.request_state
