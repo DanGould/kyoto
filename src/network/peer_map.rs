@@ -3,6 +3,7 @@ use std::{
     fmt::Debug,
     net::IpAddr,
     sync::Arc,
+    time::Duration,
 };
 
 use crate::network::addrman::Record;
@@ -35,6 +36,8 @@ use crate::{
 
 use super::{AddressBook, ConnectionType, MainThreadMessage, PeerThreadMessage};
 
+// Mean of the random delay before each peer is told about a transaction.
+const ANNOUNCE_DELAY_MEAN: Duration = Duration::from_secs(2);
 // How many addresses are drawn from the address book before giving up on finding a new peer.
 const NEW_PEER_SELECT_ATTEMPTS: usize = 20;
 
@@ -55,6 +58,13 @@ fn deliver(
 
 // Preferred peers to connect to based on the user configuration
 type Whitelist = Vec<TrustedPeer>;
+
+// `-mean * ln(u)` for `u` in (0, 1]: an exponential delay with the given mean, capped at ten
+// means so an unlucky draw cannot hold an announcement for minutes.
+fn exponential_delay(mean: Duration, u: f64) -> Duration {
+    let u = u.clamp(f64::MIN_POSITIVE, 1.0);
+    mean.mul_f64((-u.ln()).min(10.0))
+}
 
 // A peer that is or was connected to the node
 #[derive(Debug)]
@@ -318,6 +328,26 @@ impl PeerMap {
         false
     }
 
+    // Schedule every connected peer to announce the pending transactions, each after a random
+    // delay of its own (exponential, mean `ANNOUNCE_DELAY_MEAN`). A transaction leaves the
+    // queue once a peer fetches it, so later peers announce only what nobody has fetched yet.
+    // Returns whether any peer is there to tell.
+    pub fn announce_to_all_after_delays(&self) -> bool {
+        let mut any = false;
+        for peer in self.map.values().filter(|p| !p.handle.is_finished()) {
+            any = true;
+            let main_thread_tx = peer.main_thread_tx.clone();
+            let delay = exponential_delay(ANNOUNCE_DELAY_MEAN, rand::random::<f64>());
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                let _ = main_thread_tx
+                    .send(MainThreadMessage::BroadcastPending)
+                    .await;
+            });
+        }
+        any
+    }
+
     // Pull a peer from the configuration if we have one. If not, select a random peer from the database,
     // as long as it is not from the same netgroup. If there are no peers in the database, try DNS.
     // When `whitelist_only` is set, only whitelist peers are used.
@@ -512,5 +542,79 @@ impl PeerMap {
                 .is_none_or(|peer| peer.handle.is_finished()),
             GossipSubscriptionStatus::Unsubscribed => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use bitcoin::Network;
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::network::{ConnectionType, PeerTimeoutConfig};
+    use crate::{BlockType, Dialog};
+
+    fn peer_map() -> PeerMap {
+        let (peer_thread_tx, _peer_thread_rx) = mpsc::channel(8);
+        let (info_tx, _) = mpsc::channel(8);
+        let (warn_tx, _) = mpsc::channel(8);
+        let (event_tx, _) = mpsc::unbounded_channel();
+        PeerMap::new(
+            peer_thread_tx,
+            Network::Regtest,
+            BlockType::Legacy,
+            Vec::new(),
+            false,
+            Arc::new(Dialog::new(info_tx, warn_tx, event_tx, usize::MAX)),
+            ConnectionType::ClearNet,
+            PeerTimeoutConfig::default(),
+        )
+    }
+
+    #[test]
+    fn the_announcement_delay_is_exponential_with_the_given_mean_and_capped() {
+        let mean = Duration::from_secs(2);
+        assert_eq!(exponential_delay(mean, 1.0), Duration::ZERO);
+        let at_mean = exponential_delay(mean, (-1.0f64).exp());
+        assert!((at_mean.as_secs_f64() - 2.0).abs() < 1e-6, "{at_mean:?}");
+        assert_eq!(exponential_delay(mean, 0.0), Duration::from_secs(20));
+        assert_eq!(exponential_delay(mean, -3.0), Duration::from_secs(20));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn every_peer_is_told_about_pending_transactions_after_its_own_delay() {
+        let mut map = peer_map();
+        let mut receivers = Vec::new();
+        for i in 0..3u32 {
+            let (main_thread_tx, main_thread_rx) = mpsc::channel(4);
+            let addr = AddrV2::Ipv4(Ipv4Addr::new(10, 0, 0, i as u8 + 1));
+            let record = Record::new_configured(addr, 8333, ServiceFlags::NONE);
+            map.map.insert(
+                PeerId(i),
+                ManagedPeer {
+                    record,
+                    broadcast_min: FeeRate::BROADCAST_MIN,
+                    main_thread_tx,
+                    handle: tokio::spawn(std::future::pending()),
+                },
+            );
+            receivers.push(main_thread_rx);
+        }
+        assert!(map.announce_to_all_after_delays());
+        // Ten means is the longest any delay can be.
+        let longest = ANNOUNCE_DELAY_MEAN * 10 + Duration::from_millis(1);
+        for rx in &mut receivers {
+            let told = tokio::time::timeout(longest, rx.recv()).await;
+            assert!(matches!(
+                told,
+                Ok(Some(MainThreadMessage::BroadcastPending))
+            ));
+        }
+        for (_, peer) in map.map.drain() {
+            peer.handle.abort();
+        }
+        assert!(!map.announce_to_all_after_delays(), "nobody to tell");
     }
 }
