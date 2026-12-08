@@ -603,6 +603,21 @@ impl From<Transaction> for Package {
 pub struct GossipMonitorRequest {
     scripts: HashSet<ScriptBuf>,
     txins: HashSet<OutPoint>,
+    everything: bool,
+}
+
+impl GossipMonitorRequest {
+    /// Forward every unconfirmed transaction the gossip connection relays, whatever it pays
+    /// or spends. A client that keeps its own view of the mempool (parents of its
+    /// transactions, replacements, conflicts) needs all of them, and the node already requests
+    /// every announced transaction, so nothing more is revealed to the peer.
+    pub fn everything() -> Self {
+        Self {
+            scripts: HashSet::new(),
+            txins: HashSet::new(),
+            everything: true,
+        }
+    }
 }
 
 /// Build a new [`GossipMonitorRequest`].
@@ -650,6 +665,7 @@ impl GossipMonitorRequestBuilder {
         GossipMonitorRequest {
             scripts: self.scripts,
             txins: self.txins,
+            everything: false,
         }
     }
 }

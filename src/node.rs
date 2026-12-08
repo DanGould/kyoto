@@ -370,7 +370,10 @@ impl Node {
                             }
                             ClientMessage::SubscribeGossip(request) => {
                                 let (req, oneshot) = request.into_values();
-                                let recv = self.peer_map.subscribe_to_gossip(req.scripts, req.txins).await;
+                                let recv = self
+                                    .peer_map
+                                    .subscribe_to_gossip(req.scripts, req.txins, req.everything)
+                                    .await;
                                 if oneshot.send(recv).is_err() {
                                     self.dialog.send_warning(Warning::ChannelDropped);
                                 };
@@ -410,7 +413,7 @@ impl Node {
             }
         }
         if self.peer_map.needs_gossip_listener() {
-            if let Some(peer) = self.peer_map.next_peer().await {
+            if let Some(peer) = self.peer_map.gossip_peer().await {
                 if self.peer_map.dispatch_gossip(peer).await.is_err() {
                     self.dialog.send_warning(Warning::CouldNotConnect);
                 }
