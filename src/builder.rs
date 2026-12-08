@@ -51,7 +51,8 @@ impl Builder {
     /// Only connect to peers in the whitelist. When enabled, the node will not discover
     /// new peers via DNS seeding or addr gossip. A whitelist peer that disconnects or
     /// cannot be reached is tried again after a short delay; the node keeps running
-    /// while it waits.
+    /// while it waits. With no peer configured, the node exits with
+    /// [`NodeError::NoReachablePeers`](crate::error::NodeError::NoReachablePeers).
     pub fn whitelist_only(mut self) -> Self {
         self.config.whitelist_only = true;
         self

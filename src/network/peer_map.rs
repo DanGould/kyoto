@@ -170,6 +170,11 @@ impl PeerMap {
         self.whitelist.push(peer);
     }
 
+    // Whether any peer was configured, at build time or since.
+    pub fn has_trusted_peers(&self) -> bool {
+        !self.trusted.is_empty()
+    }
+
     /// The address and port of a connected peer.
     pub fn addr(&self, nonce: PeerId) -> Option<(AddrV2, u16)> {
         self.map.get(&nonce).map(|peer| peer.record.network_addr())

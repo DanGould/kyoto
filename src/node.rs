@@ -402,10 +402,13 @@ impl Node {
                 required,
             });
             // With a whitelist only, an exhausted list is a wait, not an end:
-            // the trusted peers are tried again after a delay.
+            // the trusted peers are tried again after a delay. With nothing
+            // configured there is nothing to wait for.
             let address = match self.peer_map.next_peer().await {
                 Some(address) => address,
-                None if self.peer_map.whitelist_only => return Ok(()),
+                None if self.peer_map.whitelist_only && self.peer_map.has_trusted_peers() => {
+                    return Ok(())
+                }
                 None => return Err(NodeError::NoReachablePeers),
             };
             if self.peer_map.dispatch(address).await.is_err() {
