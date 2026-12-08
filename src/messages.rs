@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use bitcoin::p2p::address::AddrV2;
+use bitcoin::p2p::address::{AddrV2, AddrV2Message};
 use bitcoin::p2p::ServiceFlags;
 use bitcoin::Transaction;
 use bitcoin::{block::Header, BlockHash, FeeRate, Wtxid};
@@ -51,6 +51,10 @@ pub enum Event {
     FiltersSynced(SyncUpdate),
     /// A compact block filter with associated height and block hash.
     IndexedFilter(IndexedFilter),
+    /// Addresses a peer gossiped, as received. The node keeps the ones that serve compact
+    /// block filters for its own connections; a client that opens connections of its own, for
+    /// instance to announce a transaction from a fresh one, may draw on all of them.
+    PeerAddresses(Vec<AddrV2Message>),
 }
 
 /// The node has synced to a new tip of the chain.

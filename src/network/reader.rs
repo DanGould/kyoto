@@ -11,7 +11,6 @@ use bitcoin::{
         message_blockdata::Inventory,
         message_filter::{CFHeaders, CFilter},
         message_network::VersionMessage,
-        ServiceFlags,
     },
     Block, Transaction,
 };
@@ -113,13 +112,6 @@ impl<R: AsyncRead + Send + Sync + Unpin> Reader<R> {
                 if addresses.len() > MAX_ADDR {
                     return Some(ReaderMessage::Disconnect);
                 }
-                let addresses = addresses
-                    .into_iter()
-                    .filter(|f| {
-                        f.services.has(ServiceFlags::COMPACT_FILTERS)
-                            && f.services.has(ServiceFlags::NETWORK)
-                    })
-                    .collect::<Vec<AddrV2Message>>();
                 if addresses.is_empty() {
                     return None;
                 }

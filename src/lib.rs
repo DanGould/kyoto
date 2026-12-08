@@ -94,8 +94,8 @@ pub use {
 
 #[doc(inline)]
 pub use bitcoin::{
-    bip158::BlockFilter, block::Header, p2p::address::AddrV2, p2p::ServiceFlags, Block, BlockHash,
-    FeeRate, Network, ScriptBuf, Transaction, Wtxid,
+    bip158::BlockFilter, block::Header, p2p::address::AddrV2, p2p::address::AddrV2Message,
+    p2p::ServiceFlags, Block, BlockHash, FeeRate, Network, ScriptBuf, Transaction, Wtxid,
 };
 
 pub extern crate tokio;
@@ -494,6 +494,14 @@ impl Dialog {
         let _ = self.event_tx.send(message);
     }
 
+    // Events a peer causes without a request from the node are dropped while the client is
+    // behind, so a peer cannot grow the queue without bound.
+    fn send_unrequested_event(&self, message: Event) {
+        if self.pending_event_bytes.load(Ordering::Relaxed) < self.max_event_queue_size {
+            self.send_event(message);
+        }
+    }
+
     // If the events in a channel exceed a certain capacity, we temporarily stop fetching filters to
     // avoid OOM on limited systems. `Info` and `Warning` messages have a maximum channel size
     // before messages are dropped, so this does not apply. We allow going over this budget in the
@@ -721,6 +729,9 @@ impl EstimateMemoryExt for Event {
             Event::IndexedFilter(filter) => filter
                 .estimate_size()
                 .saturating_sub(std::mem::size_of::<IndexedFilter>()),
+            Event::PeerAddresses(addresses) => {
+                addresses.capacity() * std::mem::size_of::<AddrV2Message>()
+            }
         };
         std::mem::size_of::<Self>() + heap
     }
