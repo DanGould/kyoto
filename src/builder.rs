@@ -78,6 +78,16 @@ impl Builder {
         self
     }
 
+    /// How many peers must send the same filter header before it is used. Without this, every
+    /// connection the node maintains ([`required_peers`](Self::required_peers)) must agree, so
+    /// more connections means waiting for more answers; with it, the node can keep more
+    /// connections than the agreement needs. Clamped to the connection count at most and 1 at
+    /// least.
+    pub fn filter_quorum(mut self, peers: u8) -> Self {
+        self.config.filter_quorum = Some(peers.max(MIN_PEERS));
+        self
+    }
+
     /// Count the peers that agree on a filter header by network group (the /16 of an IPv4
     /// address, the /32 of an IPv6 address), so the requirement set by
     /// [`required_peers`](Self::required_peers) is not met by two addresses one operator holds.

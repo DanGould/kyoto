@@ -299,6 +299,12 @@ impl Chain {
         &self.request_state.candidates
     }
 
+    /// The agreement rule in force.
+    #[cfg(test)]
+    pub(crate) fn agreements(&self) -> super::FilterHeaderAgreements {
+        self.request_state.agreement_state
+    }
+
     /// Start height of the current filter header request.
     pub(crate) fn request_start_height(&self) -> Option<u32> {
         self.request_state

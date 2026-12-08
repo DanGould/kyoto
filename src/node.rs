@@ -133,6 +133,7 @@ impl Node {
             block_type,
             headers_only_sync,
             distinct_groups,
+            filter_quorum,
         } = config;
         // Set up a communication channel between the node and client
         let (info_tx, info_rx) = mpsc::channel::<Info>(32);
@@ -161,11 +162,16 @@ impl Node {
         let chain_state = chain_state.unwrap_or(ChainState::Checkpoint(
             HashCheckpoint::from_genesis(network),
         ));
+        // The agreement requirement cannot exceed the connections kept, or it would never be met.
+        let quorum = filter_quorum
+            .unwrap_or(required_peers)
+            .min(required_peers)
+            .max(1);
         let chain = Chain::new(
             network,
             chain_state,
             Arc::clone(&dialog),
-            required_peers,
+            quorum,
             distinct_groups,
             filter_type,
         );
@@ -1119,5 +1125,34 @@ mod tests {
         }
         assert!(!filter_holds_outputs(&block, &hash, &lying));
         assert!(!filter_holds_outputs(&block, &hash, &[]));
+    }
+
+    #[tokio::test]
+    async fn the_filter_quorum_is_separate_from_the_connection_count() {
+        use crate::chain::NetGroup;
+        use crate::Builder;
+        use bitcoin::p2p::address::AddrV2;
+        use std::net::Ipv4Addr;
+        // Four connections, two must agree: one answer alone is not enough,
+        // two agreeing answers are, so the node need not wait for all four.
+        let (node, _client) = Builder::new(Network::Regtest)
+            .required_peers(4)
+            .filter_quorum(2)
+            .build();
+        let group = |n: u8| NetGroup::of(&AddrV2::Ipv4(Ipv4Addr::new(10, n, 0, 1)));
+        assert_eq!(node.required_peers, 4);
+        let one = [(crate::network::PeerId(1), group(1))];
+        let two = [
+            (crate::network::PeerId(1), group(1)),
+            (crate::network::PeerId(2), group(2)),
+        ];
+        assert!(!node.chain.agreements().enough_agree(&one));
+        assert!(node.chain.agreements().enough_agree(&two));
+        // A quorum above the connection count is clamped to it.
+        let (node, _client) = Builder::new(Network::Regtest)
+            .required_peers(2)
+            .filter_quorum(9)
+            .build();
+        assert!(node.chain.agreements().enough_agree(&two));
     }
 }

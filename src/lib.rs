@@ -392,6 +392,7 @@ struct Config {
     block_type: BlockType,
     headers_only_sync: bool,
     distinct_groups: bool,
+    filter_quorum: Option<u8>,
 }
 
 impl Default for Config {
@@ -407,6 +408,7 @@ impl Default for Config {
             block_type: BlockType::default(),
             headers_only_sync: Default::default(),
             distinct_groups: false,
+            filter_quorum: None,
         }
     }
 }
