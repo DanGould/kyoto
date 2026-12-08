@@ -30,6 +30,11 @@ impl BlockQueue {
         }
     }
 
+    /// The response timeout the queue was built with (the retry pace less its padding).
+    pub(crate) fn response_timeout(&self) -> Duration {
+        self.spam_limit - RETRY_PADDING
+    }
+
     pub(crate) fn add(&mut self, request: impl Into<Request>) {
         let request: Request = request.into();
         self.queue.push_front(request)

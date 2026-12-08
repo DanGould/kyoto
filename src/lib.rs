@@ -88,7 +88,10 @@ pub use {
     crate::chain::ChainState,
     crate::client::{Client, EventReceiver, Requester},
     crate::error::{ClientError, NodeError},
-    crate::messages::{ConnectionFailure, Event, Info, Misbehavior, SyncUpdate, Warning},
+    crate::messages::{
+        ConnectionFailure, Event, FilterCandidate, FilterDispute, Info, Misbehavior, SyncUpdate,
+        Warning,
+    },
     crate::node::Node,
 };
 
@@ -404,6 +407,7 @@ struct Config {
     block_type: BlockType,
     headers_only_sync: bool,
     max_event_queue_size: usize,
+    distinct_groups: bool,
 }
 
 impl Default for Config {
@@ -419,6 +423,7 @@ impl Default for Config {
             block_type: BlockType::default(),
             headers_only_sync: Default::default(),
             max_event_queue_size: MIN_EVENT_QUEUE_SIZE,
+            distinct_groups: false,
         }
     }
 }
@@ -705,6 +710,18 @@ impl EstimateMemoryExt for Event {
             Event::IndexedFilter(filter) => filter
                 .estimate_size()
                 .saturating_sub(std::mem::size_of::<IndexedFilter>()),
+            Event::FilterDispute(dispute) => {
+                dispute.block.total_size()
+                    + dispute
+                        .candidates
+                        .iter()
+                        .map(|candidate| {
+                            std::mem::size_of::<FilterCandidate>()
+                                + candidate.filter.capacity()
+                                + candidate.peers.capacity() * std::mem::size_of::<(AddrV2, u16)>()
+                        })
+                        .sum::<usize>()
+            }
         };
         std::mem::size_of::<Self>() + heap
     }

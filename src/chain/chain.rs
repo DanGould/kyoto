@@ -10,8 +10,9 @@ use bitcoin::{
 use super::{
     error::{CFHeaderSyncError, CFilterSyncError, HeaderSyncError},
     graph::{AcceptHeaderChanges, BlockTree, HeaderRejection},
-    CFHeaderBatch, CFHeaderChanges, ChainState, Filter, FilterCheck, FilterHeaderRequest,
-    FilterRequest, FilterRequestState, HeaderSyncEffect, HeaderValidationExt, PeerId,
+    CFHeaderBatch, CFHeaderChanges, Candidate, ChainState, Filter, FilterCheck,
+    FilterHeaderRequest, FilterRequest, FilterRequestState, HeaderSyncEffect, HeaderValidationExt,
+    NetGroup, PeerId,
 };
 use crate::{chain::BlockHeaderChanges, messages::Event, Dialog, Info};
 use crate::{FilterType, IndexedFilter};
@@ -34,6 +35,7 @@ impl Chain {
         chain_state: ChainState,
         dialog: Arc<Dialog>,
         quorum_required: u8,
+        distinct_groups: bool,
         filter_type: FilterType,
     ) -> Self {
         let header_chain = match chain_state {
@@ -42,7 +44,7 @@ impl Chain {
         };
         Chain {
             header_chain,
-            request_state: FilterRequestState::new(quorum_required),
+            request_state: FilterRequestState::new(quorum_required, distinct_groups),
             network,
             dialog,
             filter_type,
@@ -150,6 +152,7 @@ impl Chain {
     pub(crate) fn sync_cf_headers(
         &mut self,
         peer_id: PeerId,
+        group: NetGroup,
         cf_headers: CFHeaders,
     ) -> Result<CFHeaderChanges, CFHeaderSyncError> {
         let batch: CFHeaderBatch = cf_headers.into();
@@ -199,33 +202,158 @@ impl Chain {
             return Err(CFHeaderSyncError::StartHeightMisalignment);
         }
 
-        let mut agreeing_peers = match self.request_state.pending_batch.take() {
-            Some((agreeing_peers, pending)) => {
-                if agreeing_peers.contains(&peer_id) {
-                    self.request_state.pending_batch = Some((agreeing_peers, pending));
-                    return Ok(CFHeaderChanges::AddedToQueue);
-                }
-                if pending.ne(&batch) {
-                    return Ok(CFHeaderChanges::Conflict);
-                }
-                agreeing_peers
-            }
-            None => Vec::new(),
-        };
-        agreeing_peers.push(peer_id);
+        // An answer to a request enough peers already agreed: it either says the
+        // same, or its sender disagrees with the agreed headers and is dropped.
         if self
-            .request_state
-            .agreement_state
-            .enough_agree(&agreeing_peers)
+            .header_chain
+            .filter_commitment(batch.stop_hash())
+            .is_some()
         {
+            let differing = batch.inner.iter().enumerate().find(|(i, c)| {
+                let h = expected_start_height + *i as u32;
+                let agreed = self
+                    .header_chain
+                    .block_hash_at_height(h)
+                    .and_then(|bh| self.header_chain.filter_commitment(bh));
+                agreed.map(|a| a.filter_hash) != Some(c.filter_hash)
+            });
+            return Ok(match differing {
+                Some((i, _)) => CFHeaderChanges::DisagreedWithAgreed {
+                    height: expected_start_height + i as u32,
+                },
+                None => CFHeaderChanges::AddedToQueue,
+            });
+        }
+        let candidates = &mut self.request_state.candidates;
+        // One vote per peer per request.
+        if candidates
+            .iter()
+            .any(|c| c.peers.iter().any(|(id, _)| *id == peer_id))
+        {
+            return Ok(CFHeaderChanges::AddedToQueue);
+        }
+        match candidates.iter_mut().find(|c| c.batch == batch) {
+            Some(c) => c.peers.push((peer_id, group)),
+            None => candidates.push(Candidate {
+                peers: vec![(peer_id, group)],
+                batch,
+            }),
+        }
+        Ok(self.evaluate_candidates())
+    }
+
+    /// Where the candidates for the current request stand: one candidate with
+    /// enough peers is accepted, two or more are a dispute at the first height
+    /// their filter hashes differ, anything else waits for more answers.
+    pub(crate) fn evaluate_candidates(&mut self) -> CFHeaderChanges {
+        let Some(request) = self.request_state.last_filter_header_request else {
+            return CFHeaderChanges::AddedToQueue;
+        };
+        let candidates = &self.request_state.candidates;
+        if candidates.len() >= 2 {
+            let len = candidates
+                .iter()
+                .map(|c| c.batch.len() as usize)
+                .max()
+                .unwrap_or(0);
+            let differing = (0..len).find(|i| {
+                let first = candidates.first().and_then(|c| c.batch.filter_hash_at(*i));
+                candidates
+                    .iter()
+                    .any(|c| c.batch.filter_hash_at(*i) != first)
+            });
+            // Equal filter hashes with different previous headers can only
+            // differ in history before the request; the block at the start
+            // cannot tell them apart and the quorum rule decides.
+            let height = request.start_height + differing.unwrap_or(0) as u32;
+            let block_hash = self
+                .header_chain
+                .block_hash_at_height(height)
+                .unwrap_or(request.stop_hash);
+            return CFHeaderChanges::Disputed { height, block_hash };
+        }
+        let agreed = candidates
+            .first()
+            .is_some_and(|c| self.request_state.agreement_state.enough_agree(&c.peers));
+        if agreed {
+            self.accept_candidate(0);
+            return CFHeaderChanges::Extended;
+        }
+        CFHeaderChanges::AddedToQueue
+    }
+
+    /// The candidates for the current request.
+    pub(crate) fn candidates(&self) -> &[Candidate] {
+        &self.request_state.candidates
+    }
+
+    /// Start height of the current filter header request.
+    pub(crate) fn request_start_height(&self) -> Option<u32> {
+        self.request_state
+            .last_filter_header_request
+            .map(|r| r.start_height)
+    }
+
+    /// The wire byte of the filter type this chain tracks.
+    pub(crate) fn filter_type_byte(&self) -> u8 {
+        self.filter_type.into()
+    }
+
+    /// Remove the candidates at `indexes`; their peers are returned so the
+    /// node can drop them.
+    pub(crate) fn remove_candidates(&mut self, indexes: &[usize]) -> Vec<PeerId> {
+        let mut removed = Vec::new();
+        let mut kept = Vec::new();
+        for (i, c) in self.request_state.candidates.drain(..).enumerate() {
+            if indexes.contains(&i) {
+                removed.extend(c.peers.iter().map(|(id, _)| *id));
+            } else {
+                kept.push(c);
+            }
+        }
+        self.request_state.candidates = kept;
+        removed
+    }
+
+    /// The candidate with enough agreeing peers, if one has them; with several,
+    /// the one most peers sent.
+    pub(crate) fn candidate_with_quorum(&self) -> Option<usize> {
+        let agreements = self.request_state.agreement_state;
+        self.request_state
+            .candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| agreements.enough_agree(&c.peers))
+            .max_by_key(|(_, c)| c.peers.len())
+            .map(|(i, _)| i)
+    }
+
+    /// Take candidate `index` as the agreed batch. Every other candidate's
+    /// peers are returned as the losers.
+    pub(crate) fn accept_candidate(&mut self, index: usize) -> Vec<PeerId> {
+        let Some(request) = self.request_state.last_filter_header_request else {
+            return Vec::new();
+        };
+        let candidates = core::mem::take(&mut self.request_state.candidates);
+        let mut losers = Vec::new();
+        let mut accepted = None;
+        for (i, c) in candidates.into_iter().enumerate() {
+            if i == index {
+                accepted = Some(c.batch);
+            } else {
+                losers.extend(c.peers.iter().map(|(id, _)| *id));
+            }
+        }
+        if let Some(batch) = accepted {
+            let height_of_stop_hash = self
+                .header_chain
+                .height_of_hash(request.stop_hash)
+                .unwrap_or(self.header_chain.height());
             self.push_cf_header_batch(batch, request.stop_hash);
             self.dialog
                 .send_info(Info::CFHeadersAdded(height_of_stop_hash));
-            Ok(CFHeaderChanges::Extended)
-        } else {
-            self.request_state.pending_batch = Some((agreeing_peers, batch));
-            Ok(CFHeaderChanges::AddedToQueue)
         }
+        losers
     }
 
     fn push_cf_header_batch(&mut self, mut batch: CFHeaderBatch, stop_hash: BlockHash) {
@@ -272,7 +400,7 @@ impl Chain {
             stop_hash,
         });
         if self.request_state.last_filter_header_request.ne(&request) {
-            self.request_state.pending_batch = None;
+            self.request_state.candidates.clear();
         }
         self.request_state.push_stop_hash(stop_hash);
         self.request_state.last_filter_header_request = request;
@@ -393,7 +521,7 @@ impl Chain {
     // Reset the compact filter queue because we received a new block
     pub(crate) fn clear_compact_filter_queue(&mut self) {
         self.request_state.last_filter_header_request = None;
-        self.request_state.pending_batch = None;
+        self.request_state.candidates.clear();
     }
 
     // Clear the filter header cache to rescan the filters for new scripts.
@@ -426,7 +554,7 @@ mod tests {
         Dialog,
     };
 
-    use super::{CFHeaderChanges, Chain};
+    use super::{CFHeaderChanges, Chain, NetGroup};
 
     fn new_regtest(anchor: Checkpoint, peers: u8) -> Chain {
         let (info_tx, _) = tokio::sync::mpsc::channel::<Info>(1);
@@ -437,8 +565,15 @@ mod tests {
             ChainState::Checkpoint(anchor),
             Arc::new(Dialog::new(info_tx, warn_tx, event_tx, usize::MAX)),
             peers,
+            false,
             FilterType::Basic,
         )
+    }
+
+    fn group(n: u8) -> NetGroup {
+        NetGroup::of(&bitcoin::p2p::address::AddrV2::Ipv4(
+            std::net::Ipv4Addr::new(10, n, 0, 1),
+        ))
     }
 
     fn base_block() -> Checkpoint {
@@ -557,7 +692,9 @@ mod tests {
             filter_hashes: scenario.n_most_work_filter_hashes(4),
         };
         assert_eq!(
-            chain.sync_cf_headers(1.into(), old_response).unwrap(),
+            chain
+                .sync_cf_headers(1.into(), group(1), old_response)
+                .unwrap(),
             CFHeaderChanges::AddedToQueue
         );
         chain
@@ -572,11 +709,13 @@ mod tests {
             filter_hashes: scenario.n_most_work_filter_hashes(5),
         };
         assert_eq!(
-            chain.sync_cf_headers(1.into(), response.clone()).unwrap(),
+            chain
+                .sync_cf_headers(1.into(), group(1), response.clone())
+                .unwrap(),
             CFHeaderChanges::AddedToQueue
         );
         assert_eq!(
-            chain.sync_cf_headers(2.into(), response).unwrap(),
+            chain.sync_cf_headers(2.into(), group(2), response).unwrap(),
             CFHeaderChanges::Extended
         );
         assert!(chain.is_cf_headers_synced());
@@ -594,8 +733,10 @@ mod tests {
             previous_filter_header: scenario.prev_header(),
             filter_hashes: scenario.n_most_work_filter_hashes(5),
         };
-        chain.sync_cf_headers(1.into(), headers.clone()).unwrap();
-        chain.sync_cf_headers(2.into(), headers).unwrap();
+        chain
+            .sync_cf_headers(1.into(), group(1), headers.clone())
+            .unwrap();
+        chain.sync_cf_headers(2.into(), group(2), headers).unwrap();
         assert!(chain.is_cf_headers_synced());
         let original = chain.next_filter_message();
 
@@ -620,6 +761,7 @@ mod tests {
         chain
             .sync_cf_headers(
                 1.into(),
+                group(1),
                 CFHeaders {
                     filter_type: 0,
                     stop_hash: request.stop_hash,
@@ -642,6 +784,7 @@ mod tests {
         chain
             .sync_cf_headers(
                 1.into(),
+                group(1),
                 CFHeaders {
                     filter_type: 0,
                     stop_hash: request.stop_hash,
@@ -687,6 +830,7 @@ mod tests {
         chain
             .sync_cf_headers(
                 1.into(),
+                group(1),
                 CFHeaders {
                     filter_type: 0,
                     stop_hash: old_request.stop_hash,
@@ -707,6 +851,7 @@ mod tests {
         chain
             .sync_cf_headers(
                 1.into(),
+                group(1),
                 CFHeaders {
                     filter_type: 0,
                     stop_hash: new_request.stop_hash,
@@ -762,7 +907,8 @@ mod tests {
                 filter_hashes: vec![empty_filter_hash; 5],
             };
             for peer_id in peer_ids {
-                let result = chain.sync_cf_headers(peer_id.into(), forged.clone());
+                let result =
+                    chain.sync_cf_headers(peer_id.into(), group(peer_id as u8), forged.clone());
                 assert!(
                     !matches!(result, Ok(CFHeaderChanges::Extended)),
                     "fewer than three distinct peers authenticated forged empty filters"
@@ -828,7 +974,7 @@ mod tests {
             previous_filter_header: scenario.prev_header(),
             filter_hashes,
         };
-        let cf_header_sync_res = chain.sync_cf_headers(0.into(), cf_headers);
+        let cf_header_sync_res = chain.sync_cf_headers(0.into(), group(0), cf_headers);
         assert!(cf_header_sync_res.is_ok());
         let append_attempt = cf_header_sync_res.unwrap();
         assert_eq!(CFHeaderChanges::Extended, append_attempt);
@@ -866,7 +1012,7 @@ mod tests {
             previous_filter_header: scenario.prev_header(),
             filter_hashes: scenario.n_most_work_filter_hashes(5),
         };
-        let cf_header_sync_res = chain.sync_cf_headers(0.into(), cf_headers);
+        let cf_header_sync_res = chain.sync_cf_headers(0.into(), group(0), cf_headers);
         assert!(cf_header_sync_res.is_ok());
         let append_attempt = cf_header_sync_res.unwrap();
         assert_eq!(CFHeaderChanges::Extended, append_attempt);
@@ -900,7 +1046,7 @@ mod tests {
             previous_filter_header: scenario.prev_header(),
             filter_hashes: scenario.n_most_work_filter_hashes(5),
         };
-        let cf_header_sync_res = chain.sync_cf_headers(0.into(), cf_headers);
+        let cf_header_sync_res = chain.sync_cf_headers(0.into(), group(0), cf_headers);
         assert!(cf_header_sync_res.is_ok());
         assert_eq!(cf_header_sync_res.unwrap(), CFHeaderChanges::AddedToQueue);
         let mut conflict_hashes = scenario.n_most_work_filter_hashes(4);
@@ -917,10 +1063,41 @@ mod tests {
             previous_filter_header: scenario.prev_header(),
             filter_hashes: conflict_hashes,
         };
-        let cf_header_sync_res = chain.sync_cf_headers(1.into(), cf_headers);
+        let cf_header_sync_res = chain.sync_cf_headers(1.into(), group(1), cf_headers);
         assert!(cf_header_sync_res.is_ok());
-        assert_eq!(cf_header_sync_res.unwrap(), CFHeaderChanges::Conflict);
-        assert!(chain.request_state.pending_batch.is_none());
+        // The two answers differ in their fifth filter hash only: the dispute
+        // names that height and its block, and both candidates stay until the
+        // block has been checked.
+        let disputed_height = chain
+            .header_chain
+            .height_of_hash(scenario.last_block_hash())
+            .unwrap();
+        assert_eq!(
+            cf_header_sync_res.unwrap(),
+            CFHeaderChanges::Disputed {
+                height: disputed_height,
+                block_hash: scenario.last_block_hash(),
+            }
+        );
+        assert_eq!(chain.candidates().len(), 2);
+        assert_eq!(chain.candidate_with_quorum(), None);
+        // The block showed the second answer wrong: its peer goes, the first
+        // answer waits for a second peer again.
+        assert_eq!(chain.remove_candidates(&[1]), vec![1.into()]);
+        assert_eq!(chain.evaluate_candidates(), CFHeaderChanges::AddedToQueue);
+        assert_eq!(chain.candidates().len(), 1);
+        let cf_headers = CFHeaders {
+            filter_type: 0x00,
+            stop_hash: scenario.last_block_hash(),
+            previous_filter_header: scenario.prev_header(),
+            filter_hashes: scenario.n_most_work_filter_hashes(5),
+        };
+        let cf_header_sync_res = chain.sync_cf_headers(2.into(), group(2), cf_headers);
+        assert!(cf_header_sync_res.is_ok());
+        assert_eq!(cf_header_sync_res.unwrap(), CFHeaderChanges::Extended);
+        assert!(chain.is_cf_headers_synced());
+        chain.header_chain.reset_filter_state();
+        chain.clear_compact_filter_queue();
         chain.next_cf_header_message();
         let cf_headers = CFHeaders {
             filter_type: 0x00,
@@ -928,7 +1105,7 @@ mod tests {
             previous_filter_header: scenario.prev_header(),
             filter_hashes: scenario.n_most_work_filter_hashes(5),
         };
-        let cf_header_sync_res = chain.sync_cf_headers(2.into(), cf_headers);
+        let cf_header_sync_res = chain.sync_cf_headers(2.into(), group(2), cf_headers);
         assert!(cf_header_sync_res.is_ok());
         assert_eq!(cf_header_sync_res.unwrap(), CFHeaderChanges::AddedToQueue);
         let cf_headers = CFHeaders {
@@ -937,7 +1114,7 @@ mod tests {
             previous_filter_header: scenario.prev_header(),
             filter_hashes: scenario.n_most_work_filter_hashes(5),
         };
-        let cf_header_sync_res = chain.sync_cf_headers(3.into(), cf_headers);
+        let cf_header_sync_res = chain.sync_cf_headers(3.into(), group(3), cf_headers);
         assert!(cf_header_sync_res.is_ok());
         assert_eq!(cf_header_sync_res.unwrap(), CFHeaderChanges::Extended);
         assert!(chain.is_cf_headers_synced());
@@ -959,7 +1136,7 @@ mod tests {
             previous_filter_header: scenario.prev_header(),
             filter_hashes: scenario.n_most_work_filter_hashes(5),
         };
-        let cf_header_sync_res = chain.sync_cf_headers(0.into(), cf_headers);
+        let cf_header_sync_res = chain.sync_cf_headers(0.into(), group(0), cf_headers);
         assert!(cf_header_sync_res.is_ok());
         assert_eq!(cf_header_sync_res.unwrap(), CFHeaderChanges::AddedToQueue);
         // Not enough filter hashes
@@ -969,7 +1146,7 @@ mod tests {
             previous_filter_header: scenario.prev_header(),
             filter_hashes: scenario.n_most_work_filter_hashes(4),
         };
-        let cf_header_sync_res = chain.sync_cf_headers(1.into(), cf_headers);
+        let cf_header_sync_res = chain.sync_cf_headers(1.into(), group(1), cf_headers);
         assert!(cf_header_sync_res.is_err());
         // Wrong stop hash
         let cf_headers = CFHeaders {
@@ -978,7 +1155,7 @@ mod tests {
             previous_filter_header: scenario.prev_header(),
             filter_hashes: scenario.n_most_work_filter_hashes(5),
         };
-        let cf_header_sync_res = chain.sync_cf_headers(1.into(), cf_headers);
+        let cf_header_sync_res = chain.sync_cf_headers(1.into(), group(1), cf_headers);
         assert!(cf_header_sync_res.is_err());
         let cf_headers = CFHeaders {
             filter_type: 0x00,
@@ -986,7 +1163,7 @@ mod tests {
             previous_filter_header: scenario.prev_header(),
             filter_hashes: scenario.n_most_work_filter_hashes(5),
         };
-        let cf_header_sync_res = chain.sync_cf_headers(1.into(), cf_headers);
+        let cf_header_sync_res = chain.sync_cf_headers(1.into(), group(1), cf_headers);
         assert!(cf_header_sync_res.is_ok());
         assert_eq!(cf_header_sync_res.unwrap(), CFHeaderChanges::Extended);
     }
@@ -1018,7 +1195,7 @@ mod tests {
             previous_filter_header: scenario.prev_header(),
             filter_hashes: stale_hashes,
         };
-        let cf_header_sync_res = chain.sync_cf_headers(0.into(), cf_headers);
+        let cf_header_sync_res = chain.sync_cf_headers(0.into(), group(0), cf_headers);
         assert!(cf_header_sync_res.is_ok());
         let cf_headers = CFHeaders {
             filter_type: 0x00,
@@ -1026,7 +1203,7 @@ mod tests {
             previous_filter_header: scenario.prev_header(),
             filter_hashes: scenario.n_most_work_filter_hashes(5),
         };
-        let cf_header_sync_res = chain.sync_cf_headers(1.into(), cf_headers);
+        let cf_header_sync_res = chain.sync_cf_headers(1.into(), group(1), cf_headers);
         assert!(cf_header_sync_res.is_ok());
         assert_eq!(cf_header_sync_res.unwrap(), CFHeaderChanges::AddedToQueue);
         let cf_headers = CFHeaders {
@@ -1035,7 +1212,7 @@ mod tests {
             previous_filter_header: scenario.prev_header(),
             filter_hashes: scenario.n_most_work_filter_hashes(5),
         };
-        let cf_header_sync_res = chain.sync_cf_headers(2.into(), cf_headers);
+        let cf_header_sync_res = chain.sync_cf_headers(2.into(), group(2), cf_headers);
         assert!(cf_header_sync_res.is_ok());
         assert_eq!(cf_header_sync_res.unwrap(), CFHeaderChanges::Extended);
         chain.next_filter_message();
@@ -1079,7 +1256,7 @@ mod tests {
             previous_filter_header: scenario.prev_header(),
             filter_hashes: stale_hashes,
         };
-        let cf_header_sync_res = chain.sync_cf_headers(0.into(), cf_headers);
+        let cf_header_sync_res = chain.sync_cf_headers(0.into(), group(0), cf_headers);
         assert!(cf_header_sync_res.is_ok());
         // Reorganize the blocks
         let new_chain = scenario.most_work_headers();
@@ -1097,7 +1274,7 @@ mod tests {
             previous_filter_header: scenario.prev_header(),
             filter_hashes: scenario.n_most_work_filter_hashes(5),
         };
-        let cf_header_sync_res = chain.sync_cf_headers(1.into(), cf_headers);
+        let cf_header_sync_res = chain.sync_cf_headers(1.into(), group(1), cf_headers);
         assert!(cf_header_sync_res.is_ok());
         assert_eq!(cf_header_sync_res.unwrap(), CFHeaderChanges::AddedToQueue);
         let cf_headers = CFHeaders {
@@ -1106,7 +1283,7 @@ mod tests {
             previous_filter_header: scenario.prev_header(),
             filter_hashes: scenario.n_most_work_filter_hashes(5),
         };
-        let cf_header_sync_res = chain.sync_cf_headers(2.into(), cf_headers);
+        let cf_header_sync_res = chain.sync_cf_headers(2.into(), group(2), cf_headers);
         assert!(cf_header_sync_res.is_ok());
         assert_eq!(cf_header_sync_res.unwrap(), CFHeaderChanges::Extended);
     }
@@ -1155,7 +1332,7 @@ mod tests {
             .unwrap(),
             filter_hashes: vec![filter_hash_1, filter_hash_2, filter_hash_3, filter_hash_4],
         };
-        let cf_header_sync_res = chain.sync_cf_headers(0.into(), cf_headers);
+        let cf_header_sync_res = chain.sync_cf_headers(0.into(), group(0), cf_headers);
         assert!(cf_header_sync_res.is_ok());
         let cf_headers = CFHeaders {
             filter_type: 0x00,
@@ -1167,7 +1344,7 @@ mod tests {
             .unwrap(),
             filter_hashes: vec![filter_hash_1, filter_hash_2, filter_hash_3, filter_hash_4],
         };
-        let cf_header_sync_res = chain.sync_cf_headers(0.into(), cf_headers);
+        let cf_header_sync_res = chain.sync_cf_headers(0.into(), group(0), cf_headers);
         assert!(cf_header_sync_res.is_ok());
         assert_eq!(cf_header_sync_res.unwrap(), CFHeaderChanges::Extended);
         chain.next_filter_message();
@@ -1193,7 +1370,7 @@ mod tests {
             .unwrap(),
             filter_hashes: vec![new_filter_hash_4, filter_hash_5],
         };
-        let cf_header_sync_res = chain.sync_cf_headers(1.into(), cf_headers);
+        let cf_header_sync_res = chain.sync_cf_headers(1.into(), group(1), cf_headers);
         assert!(cf_header_sync_res.is_ok());
         assert_eq!(cf_header_sync_res.unwrap(), CFHeaderChanges::AddedToQueue);
         let cf_headers = CFHeaders {
@@ -1206,7 +1383,7 @@ mod tests {
             .unwrap(),
             filter_hashes: vec![new_filter_hash_4, filter_hash_5],
         };
-        let cf_header_sync_res = chain.sync_cf_headers(1.into(), cf_headers);
+        let cf_header_sync_res = chain.sync_cf_headers(1.into(), group(1), cf_headers);
         assert!(cf_header_sync_res.is_ok());
         assert_eq!(cf_header_sync_res.unwrap(), CFHeaderChanges::Extended);
         let sync_filter_4 = chain.sync_filter(CFilter {
@@ -1248,7 +1425,7 @@ mod tests {
             previous_filter_header: scenario.prev_header(),
             filter_hashes: scenario.n_most_work_filter_hashes(4),
         };
-        let cf_header_sync_res = chain.sync_cf_headers(1.into(), cf_headers);
+        let cf_header_sync_res = chain.sync_cf_headers(1.into(), group(1), cf_headers);
         assert!(cf_header_sync_res.is_ok());
         chain.next_cf_header_message();
         let cf_headers = CFHeaders {
@@ -1257,7 +1434,7 @@ mod tests {
             previous_filter_header: scenario.prev_header(),
             filter_hashes: scenario.n_most_work_filter_hashes(5),
         };
-        let cf_header_sync_res = chain.sync_cf_headers(2.into(), cf_headers);
+        let cf_header_sync_res = chain.sync_cf_headers(2.into(), group(2), cf_headers);
         assert!(cf_header_sync_res.is_ok());
         let cf_headers = CFHeaders {
             filter_type: 0x00,
@@ -1265,7 +1442,7 @@ mod tests {
             previous_filter_header: scenario.prev_header(),
             filter_hashes: scenario.n_most_work_filter_hashes(5),
         };
-        let cf_header_sync_res = chain.sync_cf_headers(2.into(), cf_headers);
+        let cf_header_sync_res = chain.sync_cf_headers(2.into(), group(2), cf_headers);
         assert!(cf_header_sync_res.is_ok());
     }
 
@@ -1287,7 +1464,7 @@ mod tests {
             previous_filter_header: scenario.prev_header(),
             filter_hashes: first_four_filter_hashes,
         };
-        let cf_header_sync_res = chain.sync_cf_headers(1.into(), cf_headers);
+        let cf_header_sync_res = chain.sync_cf_headers(1.into(), group(1), cf_headers);
         assert!(cf_header_sync_res.is_ok());
         let last_header = scenario.last_block_header();
         let all_filter_hashes = scenario.n_most_work_filter_hashes(5);
@@ -1302,9 +1479,171 @@ mod tests {
             previous_filter_header: scenario.prev_header(),
             filter_hashes: all_filter_hashes,
         };
-        let cf_header_sync_res = chain.sync_cf_headers(1.into(), cf_headers);
+        let cf_header_sync_res = chain.sync_cf_headers(1.into(), group(1), cf_headers);
         assert!(cf_header_sync_res.is_ok());
         assert_eq!(cf_header_sync_res.unwrap(), CFHeaderChanges::AddedToQueue);
         assert!(!chain.is_cf_headers_synced());
+    }
+
+    #[test]
+    fn two_peers_in_one_network_group_count_once_when_groups_must_differ() {
+        let scenario = load_scenario();
+        let (info_tx, _) = tokio::sync::mpsc::channel::<Info>(1);
+        let (warn_tx, _) = tokio::sync::mpsc::channel::<Warning>(1);
+        let (event_tx, _) = tokio::sync::mpsc::unbounded_channel::<Event>();
+        let mut chain = Chain::new(
+            bitcoin::Network::Regtest,
+            ChainState::Checkpoint(base_block()),
+            Arc::new(Dialog::new(info_tx, warn_tx, event_tx, usize::MAX)),
+            2,
+            true,
+            FilterType::Basic,
+        );
+        chain.sync_chain(scenario.most_work_headers()).unwrap();
+        let request = chain.next_cf_header_message();
+        let headers = CFHeaders {
+            filter_type: 0,
+            stop_hash: request.stop_hash,
+            previous_filter_header: scenario.prev_header(),
+            filter_hashes: scenario.n_most_work_filter_hashes(5),
+        };
+        // Two addresses in 10.1.0.0/16 are one group.
+        assert_eq!(
+            chain
+                .sync_cf_headers(1.into(), group(1), headers.clone())
+                .unwrap(),
+            CFHeaderChanges::AddedToQueue
+        );
+        assert_eq!(
+            chain
+                .sync_cf_headers(2.into(), group(1), headers.clone())
+                .unwrap(),
+            CFHeaderChanges::AddedToQueue
+        );
+        assert!(!chain.is_cf_headers_synced());
+        assert_eq!(
+            chain.sync_cf_headers(3.into(), group(2), headers).unwrap(),
+            CFHeaderChanges::Extended
+        );
+        assert!(chain.is_cf_headers_synced());
+    }
+
+    #[test]
+    fn the_candidate_with_a_quorum_wins_and_the_rest_are_losers() {
+        let scenario = load_scenario();
+        let mut chain = new_regtest(base_block(), 2);
+        chain.sync_chain(scenario.most_work_headers()).unwrap();
+        let request = chain.next_cf_header_message();
+        let honest = CFHeaders {
+            filter_type: 0,
+            stop_hash: request.stop_hash,
+            previous_filter_header: scenario.prev_header(),
+            filter_hashes: scenario.n_most_work_filter_hashes(5),
+        };
+        let mut lying_hashes = scenario.n_most_work_filter_hashes(5);
+        lying_hashes[2] = FilterHash::from_raw_hash(sha256d::Hash::hash(&[7]));
+        let lying = CFHeaders {
+            filter_type: 0,
+            stop_hash: request.stop_hash,
+            previous_filter_header: scenario.prev_header(),
+            filter_hashes: lying_hashes,
+        };
+        chain
+            .sync_cf_headers(1.into(), group(1), honest.clone())
+            .unwrap();
+        let disputed = chain.sync_cf_headers(2.into(), group(2), lying).unwrap();
+        let third_height = chain
+            .header_chain
+            .height_of_hash(scenario.most_work_headers()[2].block_hash())
+            .unwrap();
+        assert!(matches!(
+            disputed,
+            CFHeaderChanges::Disputed { height, .. } if height == third_height
+        ));
+        assert_eq!(chain.candidate_with_quorum(), None);
+        assert_eq!(
+            chain.sync_cf_headers(3.into(), group(3), honest).unwrap(),
+            CFHeaderChanges::Disputed {
+                height: third_height,
+                block_hash: scenario.most_work_headers()[2].block_hash(),
+            }
+        );
+        assert_eq!(chain.candidate_with_quorum(), Some(0));
+        assert_eq!(chain.accept_candidate(0), vec![2.into()]);
+        assert!(chain.candidates().is_empty());
+        assert!(chain.is_cf_headers_synced());
+    }
+
+    #[test]
+    fn network_groups_follow_the_address_family() {
+        use bitcoin::p2p::address::AddrV2;
+        use std::net::{Ipv4Addr, Ipv6Addr};
+        let a = NetGroup::of(&AddrV2::Ipv4(Ipv4Addr::new(10, 1, 2, 3)));
+        let b = NetGroup::of(&AddrV2::Ipv4(Ipv4Addr::new(10, 1, 200, 9)));
+        let c = NetGroup::of(&AddrV2::Ipv4(Ipv4Addr::new(10, 2, 2, 3)));
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        let d = NetGroup::of(&AddrV2::Ipv6(Ipv6Addr::new(
+            0x2001, 0xdb8, 1, 2, 3, 4, 5, 6,
+        )));
+        let e = NetGroup::of(&AddrV2::Ipv6(Ipv6Addr::new(
+            0x2001, 0xdb8, 9, 9, 9, 9, 9, 9,
+        )));
+        let f = NetGroup::of(&AddrV2::Ipv6(Ipv6Addr::new(
+            0x2001, 0xdb9, 1, 2, 3, 4, 5, 6,
+        )));
+        assert_eq!(d, e);
+        assert_ne!(d, f);
+        let g = NetGroup::of(&AddrV2::TorV3([1; 32]));
+        let h = NetGroup::of(&AddrV2::TorV3([2; 32]));
+        assert_ne!(g, h);
+    }
+
+    #[test]
+    fn a_late_answer_that_differs_from_the_agreed_headers_is_named() {
+        let scenario = load_scenario();
+        let mut chain = new_regtest(base_block(), 2);
+        chain.sync_chain(scenario.most_work_headers()).unwrap();
+        let request = chain.next_cf_header_message();
+        let honest = CFHeaders {
+            filter_type: 0,
+            stop_hash: request.stop_hash,
+            previous_filter_header: scenario.prev_header(),
+            filter_hashes: scenario.n_most_work_filter_hashes(5),
+        };
+        chain
+            .sync_cf_headers(1.into(), group(1), honest.clone())
+            .unwrap();
+        assert_eq!(
+            chain
+                .sync_cf_headers(2.into(), group(2), honest.clone())
+                .unwrap(),
+            CFHeaderChanges::Extended
+        );
+        // The same answer again is nothing new; a different one names the
+        // first height it disagrees at.
+        assert_eq!(
+            chain.sync_cf_headers(3.into(), group(3), honest).unwrap(),
+            CFHeaderChanges::AddedToQueue
+        );
+        let mut lying_hashes = scenario.n_most_work_filter_hashes(5);
+        lying_hashes[1] = FilterHash::from_raw_hash(sha256d::Hash::hash(&[9]));
+        lying_hashes[3] = FilterHash::from_raw_hash(sha256d::Hash::hash(&[8]));
+        let lying = CFHeaders {
+            filter_type: 0,
+            stop_hash: request.stop_hash,
+            previous_filter_header: scenario.prev_header(),
+            filter_hashes: lying_hashes,
+        };
+        let second_height = chain
+            .header_chain
+            .height_of_hash(scenario.most_work_headers()[1].block_hash())
+            .unwrap();
+        assert_eq!(
+            chain.sync_cf_headers(4.into(), group(4), lying).unwrap(),
+            CFHeaderChanges::DisagreedWithAgreed {
+                height: second_height
+            }
+        );
     }
 }
