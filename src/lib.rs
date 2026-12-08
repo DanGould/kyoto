@@ -97,8 +97,8 @@ pub use {
 
 #[doc(inline)]
 pub use bitcoin::{
-    bip158::BlockFilter, block::Header, p2p::address::AddrV2, p2p::ServiceFlags, Block, BlockHash,
-    FeeRate, Network, ScriptBuf, Transaction, Wtxid,
+    bip158::BlockFilter, block::Header, p2p::address::AddrV2, p2p::address::AddrV2Message,
+    p2p::ServiceFlags, Block, BlockHash, FeeRate, Network, ScriptBuf, Transaction, Wtxid,
 };
 
 pub extern crate tokio;
@@ -739,6 +739,9 @@ impl EstimateMemoryExt for Event {
                                 + candidate.peers.capacity() * std::mem::size_of::<(AddrV2, u16)>()
                         })
                         .sum::<usize>()
+            }
+            Event::PeerAddresses(addresses) => {
+                addresses.capacity() * std::mem::size_of::<AddrV2Message>()
             }
         };
         std::mem::size_of::<Self>() + heap
