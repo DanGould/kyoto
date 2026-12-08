@@ -24,6 +24,7 @@ use tokio::{
 
 use crate::{
     broadcaster::BroadcastQueue,
+    chain::NetGroup,
     default_port_from_network,
     network::{
         dns::{bootstrap_dns, resolve_hostname_socks5},
@@ -158,6 +159,28 @@ impl PeerMap {
     pub fn add_trusted_peer(&mut self, peer: TrustedPeer) {
         self.trusted.push(peer.clone());
         self.whitelist.push(peer);
+    }
+
+    /// The address and port of a connected peer.
+    pub fn addr(&self, nonce: PeerId) -> Option<(AddrV2, u16)> {
+        self.map.get(&nonce).map(|peer| peer.record.network_addr())
+    }
+
+    /// The network group of a connected peer.
+    pub fn net_group(&self, nonce: PeerId) -> Option<NetGroup> {
+        self.addr(nonce).map(|(addr, _)| NetGroup::of(&addr))
+    }
+
+    /// Whether this connection is to a peer the caller configured.
+    pub fn is_trusted(&self, nonce: PeerId) -> bool {
+        let Some(peer) = self.map.get(&nonce) else {
+            return false;
+        };
+        let (addr, port) = peer.record.network_addr();
+        self.trusted.iter().any(|t| {
+            matches!(&t.address, TrustedPeerInner::Addr(a) if *a == addr)
+                && t.port.unwrap_or(default_port_from_network(&self.network)) == port
+        })
     }
 
     // Trusted peers that are not connected go back on the whitelist every
@@ -579,5 +602,8 @@ mod tests {
         let record = map.next_peer().await.expect("the added peer");
         assert_eq!(record.network_addr().1, 8333);
         assert_eq!(map.trusted.len(), 1);
+        // Not connected: no PeerId refers to it, so the lookups answer accordingly.
+        assert!(!map.is_trusted(super::PeerId(1)));
+        assert!(map.addr(super::PeerId(1)).is_none());
     }
 }

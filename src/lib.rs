@@ -90,7 +90,9 @@ pub use {
     crate::chain::ChainState,
     crate::client::{Client, EventReceiver, Requester},
     crate::error::{ClientError, NodeError},
-    crate::messages::{Event, Info, RejectPayload, SyncUpdate, Warning},
+    crate::messages::{
+        Event, FilterCandidate, FilterDispute, Info, RejectPayload, SyncUpdate, Warning,
+    },
     crate::node::Node,
 };
 
@@ -389,6 +391,7 @@ struct Config {
     filter_type: FilterType,
     block_type: BlockType,
     headers_only_sync: bool,
+    distinct_groups: bool,
 }
 
 impl Default for Config {
@@ -403,6 +406,7 @@ impl Default for Config {
             filter_type: FilterType::default(),
             block_type: BlockType::default(),
             headers_only_sync: Default::default(),
+            distinct_groups: false,
         }
     }
 }

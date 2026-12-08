@@ -78,6 +78,14 @@ impl Builder {
         self
     }
 
+    /// Count the peers that agree on a filter header by network group (the /16 of an IPv4
+    /// address, the /32 of an IPv6 address), so the requirement set by
+    /// [`required_peers`](Self::required_peers) is not met by two addresses one operator holds.
+    pub fn require_distinct_network_groups(mut self) -> Self {
+        self.config.distinct_groups = true;
+        self
+    }
+
     /// Initialize the chain state of the node with previous information or a starting checkpoint.
     /// This information will be used to inform the client of any block reorganizations and to
     /// enforce consensus rules on proof of work.

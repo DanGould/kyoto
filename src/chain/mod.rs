@@ -23,6 +23,7 @@ use bitcoin::{
 
 use crate::network::PeerId;
 use crate::HashCheckpoint;
+use bitcoin::p2p::address::AddrV2;
 
 const MAX_PREV_STOP_HASHES: usize = 3;
 
@@ -105,22 +106,57 @@ pub(crate) struct FilterCommitment {
     pub filter_hash: FilterHash,
 }
 
+/// The part of a peer's address that places it with its neighbours: the /16
+/// of an IPv4 address, the /32 of an IPv6 address, the whole address for
+/// anything else. Two peers in one group are likely one operator, so a
+/// quorum that must span groups is not met by two addresses in one data
+/// centre.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct NetGroup(Vec<u8>);
+
+impl NetGroup {
+    pub(crate) fn of(addr: &AddrV2) -> Self {
+        match addr {
+            AddrV2::Ipv4(ip) => NetGroup(ip.octets()[..2].to_vec()),
+            AddrV2::Ipv6(ip) => NetGroup(ip.octets()[..4].to_vec()),
+            AddrV2::TorV2(b) => NetGroup(b.to_vec()),
+            AddrV2::TorV3(b) => NetGroup(b.to_vec()),
+            AddrV2::I2p(b) => NetGroup(b.to_vec()),
+            AddrV2::Cjdns(ip) => NetGroup(ip.octets().to_vec()),
+            AddrV2::Unknown(id, b) => {
+                let mut v = vec![*id];
+                v.extend_from_slice(b);
+                NetGroup(v)
+            }
+        }
+    }
+}
+
+/// One distinct `cfheaders` answer to the current request and the peers that
+/// sent it. Peers that agree share a candidate; a disagreement is two or more
+/// candidates, settled by checking the block at the first height they differ.
+#[derive(Debug, Clone)]
+pub(crate) struct Candidate {
+    pub peers: Vec<(PeerId, NetGroup)>,
+    pub batch: CFHeaderBatch,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct FilterRequestState {
     pub last_filter_request: Option<FilterRequest>,
     pub last_filter_header_request: Option<FilterHeaderRequest>,
-    pub pending_batch: Option<(Vec<PeerId>, CFHeaderBatch)>,
+    pub candidates: Vec<Candidate>,
     pub agreement_state: FilterHeaderAgreements,
     prev_cf_header_stop_hashes: VecDeque<BlockHash>,
 }
 
 impl FilterRequestState {
-    pub(crate) fn new(required: u8) -> Self {
+    pub(crate) fn new(required: u8, distinct_groups: bool) -> Self {
         Self {
             last_filter_request: None,
             last_filter_header_request: None,
-            pending_batch: None,
-            agreement_state: FilterHeaderAgreements::new(required),
+            candidates: Vec::new(),
+            agreement_state: FilterHeaderAgreements::new(required, distinct_groups),
             prev_cf_header_stop_hashes: VecDeque::new(),
         }
     }
@@ -156,15 +192,30 @@ pub(crate) struct FilterHeaderRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FilterHeaderAgreements {
     required: u8,
+    distinct_groups: bool,
 }
 
 impl FilterHeaderAgreements {
-    pub(crate) fn new(required: u8) -> Self {
-        Self { required }
+    pub(crate) fn new(required: u8, distinct_groups: bool) -> Self {
+        Self {
+            required,
+            distinct_groups,
+        }
     }
 
-    pub(crate) fn enough_agree(&self, peers: &[PeerId]) -> bool {
-        peers.len() >= self.required as usize
+    /// Whether these peers are enough to agree a batch: `required` of them,
+    /// counted by network group when groups must be distinct.
+    pub(crate) fn enough_agree(&self, peers: &[(PeerId, NetGroup)]) -> bool {
+        let count = if self.distinct_groups {
+            peers
+                .iter()
+                .map(|(_, group)| group)
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+        } else {
+            peers.len()
+        };
+        count >= self.required as usize
     }
 }
 
@@ -172,9 +223,18 @@ impl FilterHeaderAgreements {
 pub(crate) enum CFHeaderChanges {
     AddedToQueue,
     Extended,
-    // Unfortunately, auditing each peer by reconstruction the filter would be costly in network
-    // and compute. Instead it is easier to disconnect from all peers and try again.
-    Conflict,
+    /// Peers sent different filter headers for the current request. `height`
+    /// is the first height whose filter hash they disagree on; the block there
+    /// decides who was wrong.
+    Disputed {
+        height: u32,
+        block_hash: BlockHash,
+    },
+    /// A peer answered a request enough peers had already agreed, with a
+    /// different filter hash at `height`.
+    DisagreedWithAgreed {
+        height: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -213,6 +273,11 @@ impl CFHeaderBatch {
 
     fn len(&self) -> u32 {
         self.inner.len() as u32
+    }
+
+    /// The filter hash at `index` into the batch.
+    pub(crate) fn filter_hash_at(&self, index: usize) -> Option<FilterHash> {
+        self.inner.get(index).map(|c| c.filter_hash)
     }
 
     fn take_inner(&mut self) -> Vec<FilterCommitment> {

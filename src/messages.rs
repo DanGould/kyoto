@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use bitcoin::p2p::address::AddrV2;
 use bitcoin::p2p::ServiceFlags;
-use bitcoin::Transaction;
 use bitcoin::{block::Header, p2p::message_network::RejectReason, BlockHash, FeeRate, Wtxid};
+use bitcoin::{Block, Transaction};
 use tokio::sync::mpsc::Receiver;
 
 use crate::chain::{BlockHeaderChanges, IndexedHeader};
@@ -27,6 +27,10 @@ pub enum Info {
     FilterAdded(u32),
     /// A requested block has been received and is being processed.
     BlockReceived(BlockHash),
+    /// Peers disagree on the filter header at this height; the block is being fetched to decide.
+    FilterDisputeOpened(u32),
+    /// The disagreement at this height was settled.
+    FilterDisputeSettled(u32),
 }
 
 impl core::fmt::Display for Info {
@@ -38,6 +42,12 @@ impl core::fmt::Display for Info {
             Info::CFHeadersAdded(height) => write!(f, "Filter headers added to height {height}"),
             Info::FilterAdded(height) => write!(f, "Filter added at height {height}"),
             Info::BlockReceived(hash) => write!(f, "Received block {hash}"),
+            Info::FilterDisputeOpened(height) => {
+                write!(f, "Peers disagree on the filter header at height {height}")
+            }
+            Info::FilterDisputeSettled(height) => {
+                write!(f, "Filter header dispute at height {height} settled")
+            }
         }
     }
 }
@@ -51,6 +61,35 @@ pub enum Event {
     FiltersSynced(SyncUpdate),
     /// A compact block filter with associated height and block hash.
     IndexedFilter(IndexedFilter),
+    /// Peers sent different filter headers and the block alone could not tell who was wrong.
+    /// The client may know the scripts of the block's inputs and answer with
+    /// [`Requester::settle_filter_dispute`](crate::Requester::settle_filter_dispute).
+    FilterDispute(FilterDispute),
+}
+
+/// A filter-header disagreement the node could not settle from the block's outputs alone.
+///
+/// Every candidate's filter holds every output script of the block; they may still differ in
+/// the scripts of the block's inputs, which the node cannot derive without the spent outputs.
+#[derive(Debug, Clone)]
+pub struct FilterDispute {
+    /// Height of the disputed block.
+    pub height: u32,
+    /// Hash of the disputed block.
+    pub block_hash: BlockHash,
+    /// The block, fetched for the dispute.
+    pub block: Block,
+    /// The distinct filters peers served for it, each with the peers that stand behind it.
+    pub candidates: Vec<FilterCandidate>,
+}
+
+/// One of the filters in a [`FilterDispute`].
+#[derive(Debug, Clone)]
+pub struct FilterCandidate {
+    /// Addresses and ports of the peers whose filter headers commit to this filter.
+    pub peers: Vec<(AddrV2, u16)>,
+    /// The filter's bytes as served.
+    pub filter: Vec<u8>,
 }
 
 /// The node has synced to a new tip of the chain.
@@ -109,6 +148,11 @@ pub(crate) enum ClientMessage {
     GetBroadcastMinFeeRate(ClientRequest<(), FeeRate>),
     /// Get info on connections
     GetPeerInfo(ClientRequest<(), Vec<(AddrV2, ServiceFlags)>>),
+    /// The client's verdict on a [`FilterDispute`]: the candidates it found dishonest.
+    SettleFilterDispute {
+        block_hash: BlockHash,
+        dishonest: Vec<usize>,
+    },
     /// Look up a header at a specific height in the chain of most work.
     GetHeader(ClientRequest<u32, Option<IndexedHeader>>),
     /// Look up the height of a block hash in the chain of most work.
@@ -175,6 +219,24 @@ pub enum Warning {
     },
     /// A channel that was supposed to receive a message was dropped.
     ChannelDropped,
+    /// A peer was disconnected over a filter header disagreement.
+    FilterPeerDropped {
+        /// The peer's address.
+        address: AddrV2,
+        /// The peer's port.
+        port: u16,
+        /// The disputed height.
+        height: u32,
+        /// Why it was dropped.
+        reason: String,
+        /// Whether the peer was also banned (a trusted peer never is).
+        banned: bool,
+    },
+    /// Peers disagree on a filter header and neither the block nor a quorum settles it yet.
+    FilterHeadersDisputed {
+        /// The disputed height.
+        height: u32,
+    },
 }
 
 impl core::fmt::Display for Warning {
@@ -221,6 +283,25 @@ impl core::fmt::Display for Warning {
                 write!(
                     f,
                     "A channel that was supposed to receive a message was dropped."
+                )
+            }
+            Warning::FilterPeerDropped {
+                address,
+                port,
+                height,
+                reason,
+                banned,
+            } => {
+                write!(
+                    f,
+                    "Peer {address:?}:{port} dropped over the filter header at height {height}: {reason}{}",
+                    if *banned { " (banned)" } else { "" }
+                )
+            }
+            Warning::FilterHeadersDisputed { height } => {
+                write!(
+                    f,
+                    "Peers disagree on the filter header at height {height} and no quorum settles it."
                 )
             }
         }

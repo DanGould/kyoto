@@ -1,19 +1,24 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use bitcoin::{
+    bip158::BlockFilter,
     block::Header,
-    hashes::Hash,
+    hashes::{sha256d, Hash},
     p2p::{
         message_blockdata::GetHeadersMessage,
-        message_filter::{CFHeaders, CFilter},
+        message_filter::{CFHeaders, CFilter, GetCFilters},
         message_network::VersionMessage,
         ServiceFlags,
     },
-    Block, BlockHash, Network, Wtxid,
+    Block, BlockHash, FilterHash, Network, Wtxid,
 };
 use tokio::{
     select,
-    sync::mpsc::{self},
+    sync::{mpsc, oneshot},
 };
 use tokio::{
     sync::mpsc::{Receiver, UnboundedReceiver},
@@ -39,12 +44,56 @@ use crate::{
 use super::{
     client::{Client, EventReceiver},
     error::NodeError,
-    messages::{ClientMessage, Event, Info, SyncUpdate, Warning},
+    messages::{ClientMessage, Event, FilterCandidate, FilterDispute, Info, SyncUpdate, Warning},
     Dialog,
 };
 
 pub(crate) const WTXID_VERSION: u32 = 70016;
 const LOOP_TIMEOUT: Duration = Duration::from_millis(10);
+/// How long the client has to answer a [`Event::FilterDispute`] before the quorum rule decides.
+const CLIENT_VERDICT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// A filter-header disagreement being settled: the block at the first height the
+/// candidates differ on, and each candidate's filter for it.
+#[derive(Debug)]
+struct Dispute {
+    height: u32,
+    block_hash: BlockHash,
+    block: Option<Block>,
+    filters: HashMap<PeerId, Vec<u8>>,
+    opened: Instant,
+    phase: DisputePhase,
+    // Keeps the block request's channel alive until the block is in.
+    _block_rx: oneshot::Receiver<Result<IndexedBlock, FetchBlockError>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DisputePhase {
+    /// Waiting for the block and one filter per candidate.
+    Collecting,
+    /// Every remaining candidate's filter holds the block's output scripts; the client was asked.
+    AwaitingClient(Instant),
+    /// No candidate has a quorum; waiting for more peers to answer.
+    Standoff,
+}
+
+/// Does `filter` hold every spendable output script of `block`? A correct BIP 158 basic filter
+/// does; one that leaves an output out is lying about this block.
+fn filter_holds_outputs(block: &Block, block_hash: &BlockHash, filter: &[u8]) -> bool {
+    let scripts: Vec<Vec<u8>> = block
+        .txdata
+        .iter()
+        .flat_map(|tx| tx.output.iter())
+        .filter(|out| !out.script_pubkey.is_empty() && !out.script_pubkey.is_op_return())
+        .map(|out| out.script_pubkey.to_bytes())
+        .collect();
+    if scripts.is_empty() {
+        return true;
+    }
+    BlockFilter::new(filter)
+        .match_all(block_hash, scripts.iter().map(|s| s.as_slice()))
+        .unwrap_or(false)
+}
 
 type PeerRequirement = usize;
 
@@ -68,6 +117,7 @@ pub struct Node {
     peer_recv: Receiver<PeerThreadMessage>,
     headers_only_sync: bool,
     filter_downloads: FilterDownloads,
+    dispute: Option<Dispute>,
 }
 
 impl Node {
@@ -82,6 +132,7 @@ impl Node {
             filter_type,
             block_type,
             headers_only_sync,
+            distinct_groups,
         } = config;
         // Set up a communication channel between the node and client
         let (info_tx, info_rx) = mpsc::channel::<Info>(32);
@@ -115,6 +166,7 @@ impl Node {
             chain_state,
             Arc::clone(&dialog),
             required_peers,
+            distinct_groups,
             filter_type,
         );
         (
@@ -129,6 +181,7 @@ impl Node {
                 peer_recv: mrx,
                 headers_only_sync,
                 filter_downloads: Default::default(),
+                dispute: None,
             },
             client,
         )
@@ -152,6 +205,7 @@ impl Node {
         loop {
             // Try to advance the state of the node
             self.advance_state(&mut last_block);
+            self.advance_dispute().await;
             // Connect to more peers if we need them and remove old connections
             self.dispatch().await?;
             // If there are blocks we need in the queue, we should request them of a random peer
@@ -279,6 +333,9 @@ impl Node {
                                 if send_result.is_err() {
                                     self.dialog.send_warning(Warning::ChannelDropped);
                                 };
+                            }
+                            ClientMessage::SettleFilterDispute { block_hash, dishonest } => {
+                                self.settle_from_client(block_hash, dishonest).await;
                             }
                             ClientMessage::GetHeader(request) => {
                                 let (height, oneshot) = request.into_values();
@@ -537,6 +594,8 @@ impl Node {
                     self.dialog
                         .send_info(Info::NewChainHeight(self.chain.header_chain.height()));
                     self.block_queue.remove(&reorgs);
+                    // The disputed request is gone with the chain it was about.
+                    self.dispute = None;
                 }
             },
             Err(e) => {
@@ -556,15 +615,27 @@ impl Node {
         peer_id: PeerId,
         cf_headers: CFHeaders,
     ) -> Option<MainThreadMessage> {
-        match self.chain.sync_cf_headers(peer_id, cf_headers) {
+        let group = self.peer_map.net_group(peer_id)?;
+        match self.chain.sync_cf_headers(peer_id, group, cf_headers) {
             Ok(potential_message) => match potential_message {
                 CFHeaderChanges::AddedToQueue => None,
-                CFHeaderChanges::Extended => self.next_stateful_message(),
-                CFHeaderChanges::Conflict => {
-                    self.dialog.send_warning(Warning::UnexpectedSyncError {
-                        warning: "Found a conflict while peers are sending filter headers".into(),
-                    });
-                    Some(MainThreadMessage::Disconnect)
+                CFHeaderChanges::Extended => {
+                    self.dispute = None;
+                    self.next_stateful_message()
+                }
+                CFHeaderChanges::Disputed { height, block_hash } => {
+                    self.open_dispute(height, block_hash);
+                    None
+                }
+                CFHeaderChanges::DisagreedWithAgreed { height } => {
+                    self.drop_peer(
+                        peer_id,
+                        height,
+                        "disagreed with filter headers enough peers had already agreed on",
+                        false,
+                    )
+                    .await;
+                    None
                 }
             },
             Err(e) => {
@@ -585,6 +656,13 @@ impl Node {
         peer_id: PeerId,
         filter: CFilter,
     ) -> Option<MainThreadMessage> {
+        // A filter for the disputed block is evidence, not part of the sync.
+        if let Some(dispute) = self.dispute.as_mut() {
+            if dispute.block_hash == filter.block_hash {
+                dispute.filters.insert(peer_id, filter.filter);
+                return None;
+            }
+        }
         match self.chain.sync_filter(filter) {
             Ok(potential_message) => {
                 let FilterCheck { was_last_in_batch } = potential_message;
@@ -623,6 +701,11 @@ impl Node {
             self.peer_map.ban(peer_id).await;
             return Some(MainThreadMessage::Disconnect);
         }
+        if let Some(dispute) = self.dispute.as_mut() {
+            if dispute.block_hash == block_hash && dispute.block.is_none() {
+                dispute.block = Some(block.clone());
+            }
+        }
         let process_block_response = self.block_queue.process_block(&block_hash);
         match process_block_response {
             ProcessBlockResponse::Accepted { block_recipient } => {
@@ -656,7 +739,8 @@ impl Node {
         if matches!(
             self.state,
             NodeState::FilterHeadersSynced | NodeState::FiltersSynced
-        ) {
+        ) || self.dispute.is_some()
+        {
             let next_block = self.block_queue.pop();
             return next_block
                 .map(|(hash, block_type)| MainThreadMessage::GetBlock(hash, block_type));
@@ -690,6 +774,298 @@ impl Node {
         Some(MainThreadMessage::GetHeaders(next_headers))
     }
 
+    // Peers disagree on the filter header at `height`. Ask for the block and for each
+    // candidate's filter of it; the block's output scripts then show who left something out.
+    fn open_dispute(&mut self, height: u32, block_hash: BlockHash) {
+        if self
+            .dispute
+            .as_ref()
+            .is_some_and(|d| d.block_hash != block_hash)
+        {
+            self.dispute = None;
+        }
+        if self.dispute.is_none() {
+            let (tx, rx) = oneshot::channel();
+            self.block_queue
+                .add(ClientRequest::new((block_hash, None), tx));
+            self.dispute = Some(Dispute {
+                height,
+                block_hash,
+                block: None,
+                filters: HashMap::new(),
+                opened: Instant::now(),
+                phase: DisputePhase::Collecting,
+                _block_rx: rx,
+            });
+            self.dialog.send_info(Info::FilterDisputeOpened(height));
+        }
+        let request = GetCFilters {
+            filter_type: self.chain.filter_type_byte(),
+            start_height: height,
+            stop_hash: block_hash,
+        };
+        let Some(dispute) = self.dispute.as_mut() else {
+            return;
+        };
+        // One filter per candidate is enough: every peer behind a candidate committed to the
+        // same filter hash. Peers not yet asked get the request so a late answer is covered.
+        let peers: Vec<PeerId> = self
+            .chain
+            .candidates()
+            .iter()
+            .filter_map(|c| c.peers.first().map(|(id, _)| *id))
+            .collect();
+        for id in peers {
+            if !dispute.filters.contains_key(&id) {
+                self.peer_map
+                    .send_message(id, MainThreadMessage::GetFilters(request.clone()));
+            }
+        }
+    }
+
+    // Move an open dispute along: judge the candidates once the block and their filters are in,
+    // ask the client when the block cannot decide, fall back to the quorum rule.
+    async fn advance_dispute(&mut self) {
+        let Some(dispute) = self.dispute.as_ref() else {
+            return;
+        };
+        if self.chain.candidates().is_empty() {
+            // The request moved on (new tip) and took the candidates with it.
+            self.dispute = None;
+            return;
+        }
+        let timeout = self.block_queue.response_timeout() * 2;
+        match dispute.phase {
+            DisputePhase::Collecting => {
+                let Some(block) = dispute.block.clone() else {
+                    return;
+                };
+                let answered = self.chain.candidates().iter().all(|c| {
+                    c.peers
+                        .iter()
+                        .any(|(id, _)| dispute.filters.contains_key(id))
+                });
+                if !answered && dispute.opened.elapsed() < timeout {
+                    return;
+                }
+                self.judge_by_block(&block).await;
+            }
+            DisputePhase::AwaitingClient(since) => {
+                if since.elapsed() >= CLIENT_VERDICT_TIMEOUT {
+                    self.settle_by_quorum().await;
+                }
+            }
+            DisputePhase::Standoff => {
+                if self.chain.candidate_with_quorum().is_some() {
+                    self.settle_by_quorum().await;
+                }
+            }
+        }
+    }
+
+    // The block is in: a candidate whose filter does not hash to the header it sent, or leaves out
+    // an output script of the block, lied; its peers are dropped and banned. A candidate whose
+    // peers sent no filter in time is dropped without a ban.
+    async fn judge_by_block(&mut self, block: &Block) {
+        let Some(dispute) = self.dispute.as_ref() else {
+            return;
+        };
+        let (height, block_hash) = (dispute.height, dispute.block_hash);
+        let Some(start) = self.chain.request_start_height() else {
+            self.dispute = None;
+            return;
+        };
+        let index = (height - start) as usize;
+        let mut verdicts: Vec<(usize, &'static str, bool)> = Vec::new();
+        for (i, c) in self.chain.candidates().iter().enumerate() {
+            let filter = c.peers.iter().find_map(|(id, _)| dispute.filters.get(id));
+            let Some(filter) = filter else {
+                verdicts.push((i, "sent no filter for the disputed block", false));
+                continue;
+            };
+            let hash = FilterHash::from_raw_hash(sha256d::Hash::hash(filter));
+            if c.batch.filter_hash_at(index) != Some(hash) {
+                verdicts.push((i, "filter does not hash to the filter header it sent", true));
+            } else if !filter_holds_outputs(block, &block_hash, filter) {
+                verdicts.push((i, "filter leaves out an output script of the block", true));
+            }
+        }
+        let indexes: Vec<usize> = verdicts.iter().map(|(i, _, _)| *i).collect();
+        let reasons: Vec<(usize, &'static str, bool)> = verdicts;
+        self.drop_candidates(&indexes, &reasons, height).await;
+        self.after_candidates_changed().await;
+    }
+
+    // Remove candidates and disconnect their peers, each with its reason; banned when the block
+    // proved the lie and the peer is not one the caller configured.
+    async fn drop_candidates(
+        &mut self,
+        indexes: &[usize],
+        reasons: &[(usize, &'static str, bool)],
+        height: u32,
+    ) {
+        for (i, reason, ban) in reasons {
+            let peers: Vec<PeerId> = self
+                .chain
+                .candidates()
+                .get(*i)
+                .map(|c| c.peers.iter().map(|(id, _)| *id).collect())
+                .unwrap_or_default();
+            for id in peers {
+                self.drop_peer(id, height, reason, *ban).await;
+            }
+        }
+        self.chain.remove_candidates(indexes);
+    }
+
+    async fn drop_peer(&mut self, id: PeerId, height: u32, reason: &str, ban: bool) {
+        let Some((address, port)) = self.peer_map.addr(id) else {
+            return;
+        };
+        let banned = ban && !self.peer_map.is_trusted(id);
+        if banned {
+            self.peer_map.ban(id).await;
+        }
+        self.peer_map
+            .send_message(id, MainThreadMessage::Disconnect);
+        self.dialog.send_warning(Warning::FilterPeerDropped {
+            address,
+            port,
+            height,
+            reason: reason.to_owned(),
+            banned,
+        });
+    }
+
+    // After candidates were removed: none left means ask again; one left is accepted when enough
+    // peers stand behind it and waits otherwise; several left could not be told apart by the
+    // block, so the client gets a look before the quorum rule decides.
+    async fn after_candidates_changed(&mut self) {
+        let Some(dispute) = self.dispute.as_ref() else {
+            return;
+        };
+        let (height, block_hash) = (dispute.height, dispute.block_hash);
+        match self.chain.candidates().len() {
+            0 => {
+                self.dispute = None;
+                self.dialog.send_info(Info::FilterDisputeSettled(height));
+                if let Some(message) = self.next_stateful_message() {
+                    self.peer_map.broadcast(message);
+                }
+            }
+            1 => {
+                self.dispute = None;
+                self.dialog.send_info(Info::FilterDisputeSettled(height));
+                if let CFHeaderChanges::Extended = self.chain.evaluate_candidates() {
+                    if let Some(message) = self.next_stateful_message() {
+                        self.peer_map.broadcast(message);
+                    }
+                }
+            }
+            _ => {
+                let Some(block) = dispute.block.clone() else {
+                    self.dispute = None;
+                    return;
+                };
+                let candidates: Vec<FilterCandidate> = self
+                    .chain
+                    .candidates()
+                    .iter()
+                    .map(|c| FilterCandidate {
+                        peers: c
+                            .peers
+                            .iter()
+                            .filter_map(|(id, _)| self.peer_map.addr(*id))
+                            .collect(),
+                        filter: c
+                            .peers
+                            .iter()
+                            .find_map(|(id, _)| dispute.filters.get(id))
+                            .cloned()
+                            .unwrap_or_default(),
+                    })
+                    .collect();
+                self.dialog.send_event(Event::FilterDispute(FilterDispute {
+                    height,
+                    block_hash,
+                    block,
+                    candidates,
+                }));
+                if let Some(d) = self.dispute.as_mut() {
+                    d.phase = DisputePhase::AwaitingClient(Instant::now());
+                }
+            }
+        }
+    }
+
+    // The client's verdict on the candidates the block could not tell apart.
+    async fn settle_from_client(&mut self, block_hash: BlockHash, dishonest: Vec<usize>) {
+        let Some(dispute) = self.dispute.as_ref() else {
+            return;
+        };
+        if dispute.block_hash != block_hash
+            || !matches!(dispute.phase, DisputePhase::AwaitingClient(_))
+        {
+            return;
+        }
+        let height = dispute.height;
+        let reasons: Vec<(usize, &'static str, bool)> = dishonest
+            .iter()
+            .filter(|i| **i < self.chain.candidates().len())
+            .map(|i| (*i, "filter leaves out an input script of the block", true))
+            .collect();
+        let indexes: Vec<usize> = reasons.iter().map(|(i, _, _)| *i).collect();
+        self.drop_candidates(&indexes, &reasons, height).await;
+        match self.chain.candidates().len() {
+            0 | 1 => self.after_candidates_changed().await,
+            _ => self.settle_by_quorum().await,
+        }
+    }
+
+    // Candidates the block could not tell apart: the one enough peers (from distinct network
+    // groups when required) stand behind wins and the others are disconnected, not banned. With
+    // no such candidate the dispute stands until more peers answer.
+    async fn settle_by_quorum(&mut self) {
+        let Some(dispute) = self.dispute.as_ref() else {
+            return;
+        };
+        let height = dispute.height;
+        match self.chain.candidate_with_quorum() {
+            Some(winner) => {
+                let losers: Vec<usize> = (0..self.chain.candidates().len())
+                    .filter(|i| *i != winner)
+                    .collect();
+                let reasons: Vec<(usize, &'static str, bool)> = losers
+                    .iter()
+                    .map(|i| {
+                        (
+                            *i,
+                            "disagreed with the agreeing peers; could not be checked against the block",
+                            false,
+                        )
+                    })
+                    .collect();
+                self.drop_candidates(&losers, &reasons, height).await;
+                self.dispute = None;
+                self.dialog.send_info(Info::FilterDisputeSettled(height));
+                if let CFHeaderChanges::Extended = self.chain.evaluate_candidates() {
+                    if let Some(message) = self.next_stateful_message() {
+                        self.peer_map.broadcast(message);
+                    }
+                }
+            }
+            None => {
+                if let Some(d) = self.dispute.as_mut() {
+                    if d.phase != DisputePhase::Standoff {
+                        d.phase = DisputePhase::Standoff;
+                        self.dialog
+                            .send_warning(Warning::FilterHeadersDisputed { height });
+                    }
+                }
+            }
+        }
+    }
+
     // Clear the filter hash cache and redownload the filters.
     fn rescan(&mut self, height_opt: Option<u32>) -> Option<MainThreadMessage> {
         match self.state {
@@ -712,5 +1088,36 @@ impl Node {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bitcoin::bip158::BlockFilterWriter;
+    use bitcoin::constants::genesis_block;
+    use bitcoin::Network;
+
+    use super::filter_holds_outputs;
+
+    #[test]
+    fn a_filter_that_leaves_an_output_out_is_caught_by_the_block() {
+        let block = genesis_block(Network::Regtest);
+        let hash = block.block_hash();
+        let mut honest = Vec::new();
+        {
+            let mut writer = BlockFilterWriter::new(&mut honest, &block);
+            writer.add_output_scripts();
+            writer.finish().unwrap();
+        }
+        assert!(filter_holds_outputs(&block, &hash, &honest));
+        // A filter of some other script set, keyed by the same block.
+        let mut lying = Vec::new();
+        {
+            let mut writer = BlockFilterWriter::new(&mut lying, &block);
+            writer.add_element(b"not the coinbase output");
+            writer.finish().unwrap();
+        }
+        assert!(!filter_holds_outputs(&block, &hash, &lying));
+        assert!(!filter_holds_outputs(&block, &hash, &[]));
     }
 }

@@ -237,6 +237,27 @@ impl Requester {
         rx.await.map_err(|_| ClientError::RecvError)
     }
 
+    /// Answer an [`Event::FilterDispute`](crate::Event::FilterDispute): the indexes into its
+    /// `candidates` the client found dishonest, by checking their filters against scripts the
+    /// node could not derive (the block's input scripts). An empty list means the client cannot
+    /// tell either; the node then takes the candidate enough peers agree on, if there is one.
+    ///
+    /// # Errors
+    ///
+    /// If the node has stopped running.
+    pub fn settle_filter_dispute(
+        &self,
+        block_hash: BlockHash,
+        dishonest: Vec<usize>,
+    ) -> Result<(), ClientError> {
+        self.ntx
+            .send(ClientMessage::SettleFilterDispute {
+                block_hash,
+                dishonest,
+            })
+            .map_err(|_| ClientError::SendError)
+    }
+
     /// Starting after the configured checkpoint, re-emit all block filters.
     ///
     /// # Errors
