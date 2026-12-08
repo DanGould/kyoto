@@ -436,9 +436,8 @@ impl Node {
         let (transaction, oneshot) = broadcast.into_values();
         queue.add_to_queue(transaction, oneshot);
         drop(queue);
-        crate::debug!("Sending transaction to a random peer");
-        self.peer_map
-            .send_random(MainThreadMessage::BroadcastPending);
+        crate::debug!("Announcing the transaction to every peer, each after its own delay");
+        self.peer_map.announce_to_all_after_delays();
     }
 
     // Try to continue with the syncing process
