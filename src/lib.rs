@@ -409,6 +409,8 @@ struct Config {
     max_event_queue_size: usize,
     distinct_groups: bool,
     filter_quorum: Option<u8>,
+    headers_in_memory: Option<u32>,
+    keep_unchecked_from: Option<u32>,
 }
 
 impl Default for Config {
@@ -426,6 +428,8 @@ impl Default for Config {
             max_event_queue_size: MIN_EVENT_QUEUE_SIZE,
             distinct_groups: false,
             filter_quorum: None,
+            headers_in_memory: None,
+            keep_unchecked_from: None,
         }
     }
 }

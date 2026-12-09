@@ -131,6 +131,7 @@ impl Chain {
                 },
             }
         }
+        self.header_chain.prune();
         if !reorgs.is_empty() {
             return Ok(HeaderSyncEffect::Reorg(reorgs));
         }
