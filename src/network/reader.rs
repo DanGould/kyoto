@@ -23,7 +23,7 @@ use super::TimeSensitiveId;
 // From Bitcoin Core PR #29575
 const MAX_ADDR: usize = 1_000;
 const MAX_INV: usize = 50_000;
-const MAX_HEADERS: usize = 2_000;
+pub(crate) const MAX_HEADERS: usize = 2_000;
 
 pub(in crate::network) struct Reader<R: AsyncRead + Send + Sync + Unpin> {
     parser: MessageParser<R>,

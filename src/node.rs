@@ -595,6 +595,10 @@ impl Node {
         peer_id: PeerId,
         headers: Vec<Header>,
     ) -> Option<MainThreadMessage> {
+        // A full batch can only say the peer has more; when every header in
+        // it is already known (another peer sent the same batch first) the
+        // sync is not over.
+        let full_batch = headers.len() >= crate::network::reader::MAX_HEADERS;
         let chain = &mut self.chain;
         match chain.sync_chain(headers) {
             Ok(effect) => match effect {
@@ -606,7 +610,7 @@ impl Node {
                         .send_info(Info::NewChainHeight(self.chain.header_chain.height()));
                 }
                 HeaderSyncEffect::Empty => {
-                    if self.state == NodeState::Behind {
+                    if self.state == NodeState::Behind && !full_batch {
                         self.state = NodeState::HeadersSynced;
                     }
                 }
