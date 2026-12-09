@@ -7,6 +7,7 @@ pub(crate) enum HeaderSyncError {
     HeadersNotConnected,
     InvalidHeaderWork,
     InvalidHeaderTimes,
+    FutureHeaderTime,
     InvalidCheckpoint,
     MiscalculatedDifficulty,
     InvalidBits,
@@ -24,6 +25,12 @@ impl Display for HeaderSyncError {
             }
             HeaderSyncError::InvalidHeaderTimes => {
                 write!(f, "one or more headers do not have a valid block time")
+            }
+            HeaderSyncError::FutureHeaderTime => {
+                write!(
+                    f,
+                    "a header is more than two hours ahead of the local clock"
+                )
             }
             HeaderSyncError::InvalidCheckpoint => {
                 write!(f, "a checkpoint in the chain did not match")

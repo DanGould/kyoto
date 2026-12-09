@@ -24,7 +24,7 @@ use crate::{
     chain::{
         block_queue::{BlockQueue, ProcessBlockResponse},
         chain::Chain,
-        error::{CFHeaderSyncError, CFilterSyncError},
+        error::{CFHeaderSyncError, CFilterSyncError, HeaderSyncError},
         CFHeaderChanges, ChainState, Checkpoint, FilterCheck, HeaderSyncEffect, IndexedHeader,
     },
     error::FetchBlockError,
@@ -563,6 +563,10 @@ impl Node {
                     self.block_queue.remove(&reorgs);
                 }
             },
+            // The local clock may be the one that is wrong, so the peer is not
+            // banned. It is dropped so the headers are asked of another peer,
+            // and the header is accepted once it is no longer too far ahead.
+            Err(HeaderSyncError::FutureHeaderTime) => return Some(MainThreadMessage::Disconnect),
             Err(_) => {
                 self.dialog
                     .send_warning(Warning::PeerMisbehaved(Misbehavior::InvalidHeaders));
@@ -738,6 +742,61 @@ impl Node {
                     self.next_filter_request()
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bitcoin::{block::Version, constants::genesis_block, TxMerkleNode};
+
+    use super::*;
+    use crate::builder::Builder;
+
+    // Regtest headers on top of genesis, each with a valid proof of work.
+    fn regtest_headers(count: usize) -> Vec<Header> {
+        let genesis = genesis_block(Network::Regtest).header;
+        let mut prev = genesis;
+        (0..count)
+            .map(|_| {
+                let mut header = Header {
+                    version: Version::TWO,
+                    prev_blockhash: prev.block_hash(),
+                    merkle_root: TxMerkleNode::all_zeros(),
+                    time: prev.time + 1,
+                    bits: genesis.bits,
+                    nonce: 0,
+                };
+                while header.validate_pow(header.target()).is_err() {
+                    header.nonce += 1;
+                }
+                prev = header;
+                header
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_header_from_the_future_is_not_held_against_the_peer() {
+        let (mut node, mut client) = Builder::new(Network::Regtest).build();
+        let mut headers = regtest_headers(1);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as u32;
+        headers[0].time = now + 3 * 60 * 60;
+        while headers[0].validate_pow(headers[0].target()).is_err() {
+            headers[0].nonce += 1;
+        }
+        let response = node.handle_headers(PeerId(0), headers).await;
+        assert!(matches!(response, Some(MainThreadMessage::Disconnect)));
+        assert_eq!(node.chain.header_chain.height(), 0);
+        // Disconnected, but not reported or banned as misbehaving.
+        while let Ok(warning) = client.warn_rx.try_recv() {
+            assert!(
+                !matches!(warning, Warning::PeerMisbehaved(_)),
+                "{warning:?}"
+            );
         }
     }
 }
