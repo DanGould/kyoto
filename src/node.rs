@@ -580,9 +580,7 @@ impl Node {
         match self.state {
             NodeState::Behind => (),
             _ => {
-                if !version_message.services.has(ServiceFlags::COMPACT_FILTERS)
-                    || !version_message.services.has(ServiceFlags::NETWORK)
-                {
+                if !serves_filters(version_message.services) {
                     self.dialog.send_warning(Warning::NoCompactFilters);
                     return Ok(MainThreadMessage::Disconnect);
                 }
@@ -1176,6 +1174,15 @@ impl Node {
     }
 }
 
+// Whether a peer can serve this node after the first header sync: compact
+// filters, and blocks either from the whole chain (NODE_NETWORK) or from the
+// last 288 (NODE_NETWORK_LIMITED, a pruned node), which covers the blocks a
+// synced node asks for.
+fn serves_filters(services: ServiceFlags) -> bool {
+    services.has(ServiceFlags::COMPACT_FILTERS)
+        && (services.has(ServiceFlags::NETWORK) || services.has(ServiceFlags::NETWORK_LIMITED))
+}
+
 #[cfg(test)]
 mod tests {
     use bitcoin::bip158::BlockFilterWriter;
@@ -1183,6 +1190,16 @@ mod tests {
     use bitcoin::Network;
 
     use super::filter_holds_outputs;
+
+    #[test]
+    fn a_pruned_node_serving_filters_is_kept() {
+        use bitcoin::p2p::ServiceFlags;
+        let cf = ServiceFlags::COMPACT_FILTERS;
+        assert!(super::serves_filters(ServiceFlags::NETWORK | cf));
+        assert!(super::serves_filters(ServiceFlags::NETWORK_LIMITED | cf));
+        assert!(!super::serves_filters(ServiceFlags::NETWORK));
+        assert!(!super::serves_filters(cf));
+    }
 
     #[test]
     fn a_filter_that_leaves_an_output_out_is_caught_by_the_block() {
