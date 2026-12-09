@@ -411,6 +411,7 @@ struct Config {
     filter_quorum: Option<u8>,
     headers_in_memory: Option<u32>,
     keep_unchecked_from: Option<u32>,
+    event_limits: Option<(usize, u32)>,
 }
 
 impl Default for Config {
@@ -430,6 +431,7 @@ impl Default for Config {
             filter_quorum: None,
             headers_in_memory: None,
             keep_unchecked_from: None,
+            event_limits: None,
         }
     }
 }
@@ -472,6 +474,7 @@ struct Dialog {
     event_tx: UnboundedSender<Event>,
     pending_event_bytes: Arc<AtomicUsize>,
     max_event_queue_size: usize,
+    filter_batch_size: u32,
 }
 
 impl Dialog {
@@ -487,7 +490,19 @@ impl Dialog {
             event_tx,
             pending_event_bytes: Arc::new(AtomicUsize::new(0)),
             max_event_queue_size,
+            filter_batch_size: chain::chain::FILTER_BATCH_SIZE + 1,
         }
+    }
+
+    fn with_limits(mut self, max_event_queue_size: usize, filter_batch_size: u32) -> Self {
+        self.max_event_queue_size = max_event_queue_size.max(1);
+        self.filter_batch_size = filter_batch_size.max(1);
+        self
+    }
+
+    // Filters asked for in one `getcfilters`.
+    fn filter_batch_size(&self) -> u32 {
+        self.filter_batch_size
     }
 
     fn send_warning(&self, warning: Warning) {
@@ -506,13 +521,22 @@ impl Dialog {
 
     // If the events in a channel exceed a certain capacity, we temporarily stop fetching filters to
     // avoid OOM on limited systems. `Info` and `Warning` messages have a maximum channel size
-    // before messages are dropped, so this does not apply. We allow going over this budget in the
-    // case of header chain changes, which are important to process and do not consume high amounts
-    // of memory.
+    // before messages are dropped, so this does not apply.
     fn can_fit_filter_batch(&self) -> bool {
-        self.pending_event_bytes.load(Ordering::Relaxed)
-            + (chain::chain::FILTER_BATCH_SIZE as usize) * FILTER_TYPICAL_SIZE
-            < self.max_event_queue_size
+        let pending = self.pending_event_bytes.load(Ordering::Relaxed);
+        // With nothing waiting a batch always goes out, so a budget smaller than
+        // one batch slows the download down instead of stopping it.
+        pending == 0
+            || pending + (self.filter_batch_size as usize) * FILTER_TYPICAL_SIZE
+                < self.max_event_queue_size
+    }
+
+    // The next batch of headers is asked for only while the client keeps up: a
+    // header download from far behind is one event per header, and with the
+    // client slower than the peer they would pile up without bound. One batch
+    // may go over the budget by up to its size.
+    fn can_take_header_batch(&self) -> bool {
+        self.pending_event_bytes.load(Ordering::Relaxed) < self.max_event_queue_size
     }
 }
 

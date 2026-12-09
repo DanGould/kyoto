@@ -64,6 +64,18 @@ impl Builder {
         self
     }
 
+    /// Bound the events waiting for the client by their estimated memory, as
+    /// [`Builder::maximum_event_queue_size`] does, but without its 128 MiB floor,
+    /// and set how many filters are asked for at a time. Header and filter
+    /// requests wait while `max_bytes` or more are unread; with nothing unread a
+    /// filter batch always goes out. A mainnet filter is about 20 kB, so a batch of
+    /// 1000 (the default) is about 20 MB in flight. Overrides
+    /// [`Builder::maximum_event_queue_size`].
+    pub fn event_limits(mut self, max_bytes: usize, filter_batch: u32) -> Self {
+        self.config.event_limits = Some((max_bytes, filter_batch));
+        self
+    }
+
     /// Only connect to peers in the whitelist. When enabled, the node will not discover
     /// new peers via DNS seeding or addr gossip. A whitelist peer that disconnects or
     /// cannot be reached is tried again after a short delay; the node keeps running

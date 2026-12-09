@@ -126,6 +126,7 @@ pub struct Node {
     filter_downloads: FilterDownloads,
     dispute: Option<Dispute>,
     recent_disputes: VecDeque<BlockHash>,
+    held_header_request: Option<PeerId>,
 }
 
 impl Node {
@@ -145,6 +146,7 @@ impl Node {
             filter_quorum,
             headers_in_memory,
             keep_unchecked_from,
+            event_limits,
         } = config;
         // Set up a communication channel between the node and client
         let (info_tx, info_rx) = mpsc::channel::<Info>(32);
@@ -152,12 +154,11 @@ impl Node {
         let (event_tx, event_rx) = mpsc::unbounded_channel::<Event>();
         let (ctx, crx) = mpsc::unbounded_channel::<ClientMessage>();
         // A structured way to talk to the client
-        let dialog = Arc::new(Dialog::new(
-            info_tx,
-            warn_tx,
-            event_tx,
-            max_event_queue_size,
-        ));
+        let mut dialog = Dialog::new(info_tx, warn_tx, event_tx, max_event_queue_size);
+        if let Some((max_bytes, filter_batch)) = event_limits {
+            dialog = dialog.with_limits(max_bytes, filter_batch);
+        }
+        let dialog = Arc::new(dialog);
         let event_rx = EventReceiver::new(event_rx, Arc::clone(&dialog.pending_event_bytes));
         let client = Client::new(info_rx, warn_rx, event_rx, ctx);
         // We always assume we are behind
@@ -208,6 +209,7 @@ impl Node {
                 filter_downloads: Default::default(),
                 dispute: None,
                 recent_disputes: VecDeque::new(),
+                held_header_request: None,
             },
             client,
         )
@@ -477,8 +479,22 @@ impl Node {
     // Try to continue with the syncing process
     fn advance_state(&mut self, last_block: &mut LastBlockMonitor) {
         match self.state {
-            // This state is updated upon receiving new block headers
-            NodeState::Behind => (),
+            // This state is updated upon receiving new block headers, and by the
+            // client reading enough events for a held header request to go out.
+            NodeState::Behind => {
+                if let Some(peer) = self.held_header_request {
+                    if self.dialog.can_take_header_batch() {
+                        self.held_header_request = None;
+                        let headers = GetHeadersMessage {
+                            version: WTXID_VERSION,
+                            locator_hashes: self.chain.header_chain.locators(),
+                            stop_hash: BlockHash::all_zeros(),
+                        };
+                        self.peer_map
+                            .send_message(peer, MainThreadMessage::GetHeaders(headers));
+                    }
+                }
+            }
             NodeState::HeadersSynced => {
                 if self.headers_only_sync {
                     self.state = NodeState::FiltersSynced;
@@ -668,7 +684,13 @@ impl Node {
                 return Some(MainThreadMessage::Disconnect);
             }
         }
-        self.next_stateful_message()
+        match self.next_stateful_message() {
+            Some(MainThreadMessage::GetHeaders(_)) if !self.dialog.can_take_header_batch() => {
+                self.held_header_request = Some(peer_id);
+                None
+            }
+            next => next,
+        }
     }
 
     // Compact filter headers may result in a number of outcomes, including the need to audit filters.
