@@ -1,5 +1,5 @@
 extern crate tokio;
-use std::{io, sync::Arc, time::Duration};
+use std::{collections::VecDeque, io, sync::Arc, time::Duration};
 
 use crate::network::addrman::Record;
 use bip324::futures::{Protocol, ProtocolReader};
@@ -56,7 +56,13 @@ pub(crate) struct Peer {
     message_state: MessageState,
     tx_queue: Arc<Mutex<BroadcastQueue>>,
     relay_policy: RelayPolicy,
+    // Blocks this peer announced lately, so a repeated announcement does not
+    // cause another round of header requests.
+    recent_blocks: VecDeque<BlockHash>,
 }
+
+// Block announcements remembered per peer.
+const RECENT_ANNOUNCEMENTS: usize = 16;
 
 impl Peer {
     #[allow(clippy::too_many_arguments)]
@@ -86,6 +92,7 @@ impl Peer {
             timeout_config,
             message_state: MessageState::new(timeout_config.response_timeout),
             tx_queue,
+            recent_blocks: VecDeque::with_capacity(RECENT_ANNOUNCEMENTS),
         }
     }
 
@@ -292,7 +299,7 @@ impl Peer {
             }
             ReaderMessage::Inventory(hashes) => match self.relay_policy {
                 RelayPolicy::BlocksOnly => {
-                    let blocks: Vec<BlockHash> = hashes
+                    let mut blocks: Vec<BlockHash> = hashes
                         .into_iter()
                         .filter_map(|inv| match inv {
                             Inventory::Block(hash)
@@ -301,6 +308,19 @@ impl Peer {
                             _ => None,
                         })
                         .collect();
+                    // One header request per announcement: a block this peer
+                    // announced lately, in this message or an earlier one, is
+                    // not asked about again.
+                    blocks.retain(|hash| {
+                        if self.recent_blocks.contains(hash) {
+                            return false;
+                        }
+                        if self.recent_blocks.len() == RECENT_ANNOUNCEMENTS {
+                            self.recent_blocks.pop_front();
+                        }
+                        self.recent_blocks.push_back(*hash);
+                        true
+                    });
                     if blocks.is_empty() {
                         return Ok(());
                     }
@@ -638,6 +658,76 @@ mod tests {
             ended.is_ok(),
             "the connection outlived the remote closing it"
         );
+    }
+
+    #[tokio::test]
+    async fn a_repeated_block_announcement_is_passed_on_once() {
+        let (peer_thread_tx, mut peer_thread_rx) = mpsc::channel(256);
+        let (_main_thread_tx, main_thread_rx) = mpsc::channel(8);
+        let (info_tx, _info_rx) = mpsc::channel(8);
+        let (warn_tx, _warn_rx) = mpsc::channel(8);
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let address = AddrV2::Ipv4(std::net::Ipv4Addr::LOCALHOST);
+        let mut peer = Peer::new(
+            PeerId(1),
+            Record::new_from_addrv2_source(address.clone(), 18444, ServiceFlags::NONE, &address),
+            Network::Regtest,
+            BlockType::Witness,
+            RelayPolicy::BlocksOnly,
+            peer_thread_tx,
+            main_thread_rx,
+            Arc::new(Dialog::new(info_tx, warn_tx, event_tx, usize::MAX)),
+            Arc::new(Mutex::new(AddressBook::new())),
+            PeerTimeoutConfig::default(),
+            Arc::new(Mutex::new(BroadcastQueue::new())),
+        );
+        peer.message_state.finish_version_handshake();
+        let mut generator = MessageGenerator {
+            network: Network::Regtest,
+            transport: Transport::V1,
+            block_type: BlockType::Witness,
+        };
+        let hash = |n: u8| BlockHash::from_byte_array([n; 32]);
+        let mut writer = Vec::new();
+        for _ in 0..50 {
+            peer.handle_peer_message(
+                ReaderMessage::Inventory(vec![
+                    Inventory::Block(hash(1)),
+                    Inventory::Block(hash(2)),
+                    Inventory::Block(hash(1)),
+                ]),
+                &mut writer,
+                &mut generator,
+            )
+            .await
+            .unwrap();
+        }
+        // 20 new blocks push the first out of the memory of 16; announced
+        // again, it is passed on again.
+        for n in 3..23 {
+            peer.handle_peer_message(
+                ReaderMessage::Inventory(vec![Inventory::Block(hash(n))]),
+                &mut writer,
+                &mut generator,
+            )
+            .await
+            .unwrap();
+        }
+        peer.handle_peer_message(
+            ReaderMessage::Inventory(vec![Inventory::Block(hash(1))]),
+            &mut writer,
+            &mut generator,
+        )
+        .await
+        .unwrap();
+        let mut passed = Vec::new();
+        while let Ok(m) = peer_thread_rx.try_recv() {
+            if let PeerMessage::NewBlocks(b) = m.message {
+                passed.extend(b);
+            }
+        }
+        assert_eq!(passed.len(), 23, "{passed:?}");
+        assert_eq!(passed.iter().filter(|h| **h == hash(1)).count(), 2);
     }
 
     async fn get_data(
