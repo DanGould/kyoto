@@ -242,6 +242,12 @@ impl Node {
                                         last_block.reset();
                                     }
                                     match response {
+                                        // Filter headers are agreed across the quorum, so
+                                        // every filter peer is asked, not only the one whose
+                                        // headers brought the chain to its tip.
+                                        Some(response @ MainThreadMessage::GetFilterHeaders(_)) => {
+                                            self.peer_map.broadcast(response);
+                                        }
                                         Some(response) => {
                                             self.peer_map.send_message(peer_thread.nonce, response);
                                         }
