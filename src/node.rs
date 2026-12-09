@@ -83,6 +83,8 @@ impl Node {
             block_type,
             headers_only_sync,
             max_event_queue_size,
+            headers_in_memory,
+            keep_unchecked_from,
         } = config;
         // Set up a communication channel between the node and client
         let (info_tx, info_rx) = mpsc::channel::<Info>(32);
@@ -114,13 +116,18 @@ impl Node {
         );
         // Build the chain
         let chain_state = chain_state.unwrap_or(ChainState::Snapshot(Snapshot::genesis(network)));
-        let chain = Chain::new(
+        let mut chain = Chain::new(
             network,
             chain_state,
             Arc::clone(&dialog),
             required_peers,
             filter_type,
         );
+        if let Some(depth) = headers_in_memory {
+            chain
+                .header_chain
+                .limit_headers_in_memory(depth, keep_unchecked_from);
+        }
         (
             Self {
                 state,

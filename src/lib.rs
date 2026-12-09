@@ -405,6 +405,8 @@ struct Config {
     block_type: BlockType,
     headers_only_sync: bool,
     max_event_queue_size: usize,
+    headers_in_memory: Option<u32>,
+    keep_unchecked_from: Option<u32>,
 }
 
 impl Default for Config {
@@ -420,6 +422,8 @@ impl Default for Config {
             block_type: BlockType::default(),
             headers_only_sync: Default::default(),
             max_event_queue_size: DEFAULT_EVENT_QUEUE_SIZE,
+            headers_in_memory: None,
+            keep_unchecked_from: None,
         }
     }
 }
