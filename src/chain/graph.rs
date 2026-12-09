@@ -11,6 +11,10 @@ use super::{FilterCommitment, HeightExt, IndexedHeader, ZerolikeExt};
 type Height = u32;
 
 const LOCATOR_INDEX: &[Height] = &[1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024];
+/// A header's time must be above the median of this many ancestors' times.
+const MEDIAN_TIME_SPAN: usize = 11;
+/// A header may be at most this far ahead of the local clock.
+const MAX_FUTURE_BLOCK_TIME: u64 = 2 * 60 * 60;
 
 #[derive(Debug, Clone)]
 pub(crate) enum AcceptHeaderChanges {
@@ -35,6 +39,10 @@ pub(crate) enum HeaderRejection {
         got: CompactTarget,
     },
     UnknownPrevHash(BlockHash),
+    /// The time is not above the median time of the previous eleven blocks.
+    TimeTooOld,
+    /// The time is more than two hours ahead of the local clock.
+    TimeTooNew,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -162,6 +170,9 @@ impl BlockTree {
     pub(crate) fn accept_header(&mut self, new_header: Header) -> AcceptHeaderChanges {
         let new_hash = new_header.block_hash();
         let prev_hash = new_header.prev_blockhash;
+        if let Some(rejection) = self.check_time(&new_header) {
+            return AcceptHeaderChanges::Rejected(rejection);
+        }
 
         if self.active_tip.hash.eq(&prev_hash) {
             let new_height = self.active_tip.height.increment();
@@ -300,6 +311,33 @@ impl BlockTree {
             // This chain doesn't link to ours in any known way
             None => AcceptHeaderChanges::Rejected(HeaderRejection::UnknownPrevHash(prev_hash)),
         }
+    }
+
+    // The time rules of a header whose parent is known: above the median time of
+    // the eleven blocks before it (fewer only at the start of the chain), and no
+    // more than two hours ahead of the local clock. A tree started from a
+    // snapshot or checkpoint skips the median until it holds eleven ancestors.
+    fn check_time(&self, header: &Header) -> Option<HeaderRejection> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if u64::from(header.time) > now + MAX_FUTURE_BLOCK_TIME {
+            return Some(HeaderRejection::TimeTooNew);
+        }
+        let mut times = Vec::with_capacity(MEDIAN_TIME_SPAN);
+        let mut lowest = None;
+        for node in self.ancestors(header.prev_blockhash).take(MEDIAN_TIME_SPAN) {
+            times.push(node.header.time);
+            lowest = Some(node.height);
+        }
+        let from_genesis = lowest == Some(0);
+        if times.len() < MEDIAN_TIME_SPAN && !from_genesis {
+            return None;
+        }
+        times.sort_unstable();
+        let median = times[times.len() / 2];
+        (header.time <= median).then_some(HeaderRejection::TimeTooOld)
     }
 
     fn switch_to_fork(&mut self, new_best: &Tip) -> (Vec<IndexedHeader>, Vec<IndexedHeader>) {
@@ -998,6 +1036,58 @@ mod tests {
         retarget.bits = expected;
         assert!(matches!(
             tree.accept_header(retarget),
+            AcceptHeaderChanges::Accepted { .. }
+        ));
+    }
+
+    #[test]
+    fn header_times_follow_the_median_and_the_clock() {
+        let network = Network::Bitcoin;
+        let template = genesis_block(network).header;
+        let mut root = template;
+        root.time = 1_600_000_000;
+        let mut tree = BlockTree::from_header(IndexedHeader::new(100, root), network);
+        let mut parent = root;
+        // Fewer than eleven known ancestors: the median is not checked yet.
+        for _ in 0..10 {
+            let mut header = template;
+            header.prev_blockhash = parent.block_hash();
+            header.time = parent.time + 600;
+            assert!(matches!(
+                tree.accept_header(header),
+                AcceptHeaderChanges::Accepted { .. }
+            ));
+            parent = header;
+        }
+        // Eleven ancestors, times root+0..root+6000: the median is root+3000.
+        let median = root.time + 3000;
+        let mut old = template;
+        old.prev_blockhash = parent.block_hash();
+        old.time = median;
+        assert!(matches!(
+            tree.accept_header(old),
+            AcceptHeaderChanges::Rejected(HeaderRejection::TimeTooOld)
+        ));
+        let mut just_above = old;
+        just_above.time = median + 1;
+        assert!(matches!(
+            tree.accept_header(just_above),
+            AcceptHeaderChanges::Accepted { .. }
+        ));
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as u32;
+        let mut future = template;
+        future.prev_blockhash = just_above.block_hash();
+        future.time = now + 2 * 60 * 60 + 60;
+        assert!(matches!(
+            tree.accept_header(future),
+            AcceptHeaderChanges::Rejected(HeaderRejection::TimeTooNew)
+        ));
+        future.time = now + 60;
+        assert!(matches!(
+            tree.accept_header(future),
             AcceptHeaderChanges::Accepted { .. }
         ));
     }

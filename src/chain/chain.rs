@@ -133,6 +133,9 @@ impl Chain {
                         expected: _,
                         got: _,
                     } => return Err(HeaderSyncError::InvalidBits),
+                    HeaderRejection::TimeTooOld | HeaderRejection::TimeTooNew => {
+                        return Err(HeaderSyncError::InvalidHeaderTimes)
+                    }
                     HeaderRejection::UnknownPrevHash(_) => {
                         crate::debug!("Unknown prevhash does not link to the current header chain");
                         return Err(HeaderSyncError::FloatingHeaders);
