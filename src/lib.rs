@@ -406,6 +406,8 @@ struct Config {
     headers_only_sync: bool,
     max_event_queue_size: usize,
     filter_batch_size: u32,
+    headers_in_memory: Option<u32>,
+    keep_unchecked_from: Option<u32>,
 }
 
 impl Default for Config {
@@ -422,6 +424,8 @@ impl Default for Config {
             headers_only_sync: Default::default(),
             max_event_queue_size: DEFAULT_EVENT_QUEUE_SIZE,
             filter_batch_size: chain::chain::MAX_FILTER_BATCH_SIZE,
+            headers_in_memory: None,
+            keep_unchecked_from: None,
         }
     }
 }

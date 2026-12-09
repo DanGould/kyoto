@@ -48,6 +48,22 @@ impl Builder {
         self.network
     }
 
+    /// Keep about `depth` headers below the tip in memory and drop older ones, so
+    /// the header tree stays the same size however long the chain gets. Headers
+    /// at or above `keep_unchecked_from` stay until their filters are checked
+    /// (or assumed checked by a rescan start below them); pass the height the
+    /// next filter sync will start from when it is known.
+    ///
+    /// A depth below one retarget period (2016 blocks) is raised to it, since the
+    /// next retarget is computed from the first header of the period. Reorganizations
+    /// deeper than `depth` can no longer be followed. Off by default: every header
+    /// stays in memory.
+    pub fn headers_in_memory(mut self, depth: u32, keep_unchecked_from: Option<u32>) -> Self {
+        self.config.headers_in_memory = Some(depth);
+        self.config.keep_unchecked_from = keep_unchecked_from;
+        self
+    }
+
     /// Only connect to peers in the whitelist. When enabled, the node will not discover
     /// new peers via DNS seeding or addr gossip. A whitelist peer that disconnects or
     /// cannot be reached is tried again after a short delay; the node keeps running

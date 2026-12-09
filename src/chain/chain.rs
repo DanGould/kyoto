@@ -140,6 +140,7 @@ impl Chain {
                 },
             }
         }
+        self.header_chain.prune();
         if !reorgs.is_empty() {
             return Ok(HeaderSyncEffect::Reorg(reorgs));
         }
@@ -360,6 +361,10 @@ impl Chain {
         let indexed_filter = IndexedFilter::new(height, header, filter);
         self.dialog.send_event(Event::IndexedFilter(indexed_filter));
         self.header_chain.check_filter(filter_message.block_hash);
+        // Headers kept only for their unchecked filters can go once a batch is done.
+        if was_last_in_batch {
+            self.header_chain.prune();
+        }
         self.dialog.send_info(Info::FilterAdded(height));
         Ok(FilterCheck { was_last_in_batch })
     }
