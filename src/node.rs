@@ -537,6 +537,10 @@ impl Node {
         peer_id: PeerId,
         headers: Vec<Header>,
     ) -> Option<MainThreadMessage> {
+        // A full batch can only say the peer has more; when every header in
+        // it is already known (another peer sent the same batch first) the
+        // sync is not over.
+        let full_batch = headers.len() >= crate::network::reader::MAX_HEADERS;
         let chain = &mut self.chain;
         match chain.sync_chain(headers) {
             Ok(effect) => match effect {
@@ -548,7 +552,7 @@ impl Node {
                         .send_info(Info::NewChainHeight(self.chain.header_chain.height()));
                 }
                 HeaderSyncEffect::Empty => {
-                    if self.state == NodeState::Behind {
+                    if self.state == NodeState::Behind && !full_batch {
                         self.state = NodeState::HeadersSynced;
                         self.peer_map
                             .send_message(peer_id, MainThreadMessage::SendHeaders);
@@ -739,5 +743,50 @@ impl Node {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bitcoin::{block::Version, constants::genesis_block, TxMerkleNode};
+
+    use super::*;
+    use crate::builder::Builder;
+
+    // Regtest headers on top of genesis, each with a valid proof of work.
+    fn regtest_headers(count: usize) -> Vec<Header> {
+        let genesis = genesis_block(Network::Regtest).header;
+        let mut prev = genesis;
+        (0..count)
+            .map(|_| {
+                let mut header = Header {
+                    version: Version::TWO,
+                    prev_blockhash: prev.block_hash(),
+                    merkle_root: TxMerkleNode::all_zeros(),
+                    time: prev.time + 1,
+                    bits: genesis.bits,
+                    nonce: 0,
+                };
+                while header.validate_pow(header.target()).is_err() {
+                    header.nonce += 1;
+                }
+                prev = header;
+                header
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_full_batch_of_known_headers_does_not_end_the_sync() {
+        let (mut node, _client) = Builder::new(Network::Regtest).build();
+        let batch = regtest_headers(crate::network::reader::MAX_HEADERS);
+        node.handle_headers(PeerId(0), batch.clone()).await;
+        assert_eq!(node.state, NodeState::Behind);
+        // A second peer sends the same batch: it may have more to send.
+        node.handle_headers(PeerId(1), batch.clone()).await;
+        assert_eq!(node.state, NodeState::Behind);
+        // A short batch of known headers means the peer has nothing new.
+        node.handle_headers(PeerId(1), batch[..1].to_vec()).await;
+        assert_eq!(node.state, NodeState::HeadersSynced);
     }
 }
