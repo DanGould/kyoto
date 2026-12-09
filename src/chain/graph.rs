@@ -112,6 +112,34 @@ impl BlockTree {
         }
     }
 
+    /// A tree whose first header is `root`, kept as a node like any other, so
+    /// the headers after it are checked against it: their `bits` against the
+    /// root's (between retargets), and a retarget at the start of the root's
+    /// period against the root itself.
+    pub(crate) fn from_header(root: IndexedHeader, network: Network) -> Self {
+        let hash = root.block_hash();
+        let next_work_required =
+            (!network.params().allow_min_difficulty_blocks).then_some(root.header.bits);
+        let mut headers = HashMap::with_capacity(20_000);
+        headers.insert(
+            hash,
+            BlockNode::new(root.height, root.header, root.header.work()),
+        );
+        let mut canonical_hashes = BTreeMap::new();
+        canonical_hashes.insert(root.height, hash);
+        Self {
+            canonical_hashes,
+            headers,
+            active_tip: Tip {
+                hash,
+                height: root.height,
+                next_work_required,
+            },
+            candidate_forks: Vec::with_capacity(2),
+            network,
+        }
+    }
+
     pub(crate) fn from_genesis(network: Network) -> Self {
         let genesis = genesis_block(network);
         let height = 0;
@@ -918,6 +946,60 @@ mod tests {
             AcceptHeaderChanges::Reorganization { .. }
         ));
         assert_eq!(tree.tip_hash(), fork_next.block_hash());
+    }
+
+    #[test]
+    fn snapshot_root_checks_the_headers_after_it() {
+        let network = Network::Bitcoin;
+        let template = genesis_block(network).header;
+        let bits = CompactTarget::from_consensus(0x1c0ffff0);
+        // A snapshot that starts at the first block of a retarget period.
+        let mut root = template;
+        root.bits = bits;
+        root.time = 1_600_000_000;
+        let mut tree = BlockTree::from_header(IndexedHeader::new(4032, root), network);
+        assert_eq!(tree.height(), 4032);
+        assert_eq!(tree.header_at_height(4032), Some(root));
+
+        // Between retargets a header must carry the period's bits.
+        let mut wrong = template;
+        wrong.prev_blockhash = root.block_hash();
+        wrong.bits = CompactTarget::from_consensus(0x1c0fffe0);
+        wrong.time = root.time + 600;
+        assert!(matches!(
+            tree.accept_header(wrong),
+            AcceptHeaderChanges::Rejected(HeaderRejection::InvalidPow { .. })
+        ));
+
+        // The retarget at the end of the period is computed from the root.
+        let mut parent = root;
+        for height in 4033..=6047 {
+            let mut header = template;
+            header.prev_blockhash = parent.block_hash();
+            header.bits = bits;
+            header.time = root.time + (height - 4032) * 300;
+            assert!(matches!(
+                tree.accept_header(header),
+                AcceptHeaderChanges::Accepted { .. }
+            ));
+            parent = header;
+        }
+        let expected = CompactTarget::from_header_difficulty_adjustment(root, parent, network);
+        assert_ne!(expected, bits);
+        let mut stale_bits = template;
+        stale_bits.prev_blockhash = parent.block_hash();
+        stale_bits.bits = bits;
+        stale_bits.time = parent.time + 300;
+        assert!(matches!(
+            tree.accept_header(stale_bits),
+            AcceptHeaderChanges::Rejected(HeaderRejection::InvalidPow { .. })
+        ));
+        let mut retarget = stale_bits;
+        retarget.bits = expected;
+        assert!(matches!(
+            tree.accept_header(retarget),
+            AcceptHeaderChanges::Accepted { .. }
+        ));
     }
 
     #[test]

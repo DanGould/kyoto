@@ -43,7 +43,7 @@ impl Chain {
                 let mut header_iter = headers.into_iter();
                 match header_iter.next() {
                     Some(header) => {
-                        let mut block_tree = BlockTree::new(header, network);
+                        let mut block_tree = BlockTree::from_header(header, network);
                         for rest in header_iter {
                             let _ = block_tree.accept_header(rest.header);
                         }
