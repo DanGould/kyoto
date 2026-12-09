@@ -394,6 +394,8 @@ struct Config {
     headers_only_sync: bool,
     distinct_groups: bool,
     filter_quorum: Option<u8>,
+    headers_in_memory: Option<u32>,
+    keep_unchecked_from: Option<u32>,
 }
 
 impl Default for Config {
@@ -410,6 +412,8 @@ impl Default for Config {
             headers_only_sync: Default::default(),
             distinct_groups: false,
             filter_quorum: None,
+            headers_in_memory: None,
+            keep_unchecked_from: None,
         }
     }
 }

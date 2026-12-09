@@ -139,6 +139,8 @@ impl Node {
             headers_only_sync,
             distinct_groups,
             filter_quorum,
+            headers_in_memory,
+            keep_unchecked_from,
         } = config;
         // Set up a communication channel between the node and client
         let (info_tx, info_rx) = mpsc::channel::<Info>(32);
@@ -172,7 +174,7 @@ impl Node {
             .unwrap_or(required_peers)
             .min(required_peers)
             .max(1);
-        let chain = Chain::new(
+        let mut chain = Chain::new(
             network,
             chain_state,
             Arc::clone(&dialog),
@@ -180,6 +182,11 @@ impl Node {
             distinct_groups,
             filter_type,
         );
+        if let Some(depth) = headers_in_memory {
+            chain
+                .header_chain
+                .limit_headers_in_memory(depth, keep_unchecked_from);
+        }
         (
             Self {
                 state,

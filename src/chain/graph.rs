@@ -15,6 +15,11 @@ const LOCATOR_INDEX: &[Height] = &[1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024];
 const MEDIAN_TIME_SPAN: usize = 11;
 /// A header may be at most this far ahead of the local clock.
 const MAX_FUTURE_BLOCK_TIME: u64 = 2 * 60 * 60;
+/// The least depth a limited tree keeps: the next retarget needs the first
+/// header of the current period.
+const MIN_HEADERS_IN_MEMORY: Height = 2016;
+/// Room for nodes off the best chain in a limited tree's map.
+const SPARE_CAPACITY: usize = 128;
 
 #[derive(Debug, Clone)]
 pub(crate) enum AcceptHeaderChanges {
@@ -105,6 +110,13 @@ pub struct BlockTree {
     active_tip: Tip,
     candidate_forks: Vec<Tip>,
     network: Network,
+    limit: Option<MemoryLimit>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MemoryLimit {
+    depth: Height,
+    keep_unchecked_from: Option<Height>,
 }
 
 #[allow(unused)]
@@ -117,6 +129,7 @@ impl BlockTree {
             active_tip: tip,
             candidate_forks: Vec::with_capacity(2),
             network,
+            limit: None,
         }
     }
 
@@ -145,6 +158,7 @@ impl BlockTree {
             },
             candidate_forks: Vec::with_capacity(2),
             network,
+            limit: None,
         }
     }
 
@@ -164,6 +178,7 @@ impl BlockTree {
             active_tip: tip,
             candidate_forks: Vec::with_capacity(2),
             network,
+            limit: None,
         }
     }
 
@@ -338,6 +353,67 @@ impl BlockTree {
         times.sort_unstable();
         let median = times[times.len() / 2];
         (header.time <= median).then_some(HeaderRejection::TimeTooOld)
+    }
+
+    /// Keep about `depth` headers below the tip; see `Builder::headers_in_memory`.
+    pub(crate) fn limit_headers_in_memory(
+        &mut self,
+        depth: Height,
+        keep_unchecked_from: Option<Height>,
+    ) {
+        let depth = depth.max(MIN_HEADERS_IN_MEMORY);
+        self.limit = Some(MemoryLimit {
+            depth,
+            keep_unchecked_from,
+        });
+        self.prune();
+        self.headers.shrink_to(depth as usize + SPARE_CAPACITY);
+    }
+
+    /// Drop best-chain nodes deeper than the limit, oldest first, stopping at
+    /// the first one still waiting for its filter; then nodes off the best
+    /// chain at or below the lowest kept height.
+    pub(crate) fn prune(&mut self) {
+        let Some(limit) = self.limit else { return };
+        let Some(cutoff) = self.active_tip.height.checked_sub(limit.depth) else {
+            return;
+        };
+        while let Some((&height, &hash)) = self.canonical_hashes.first_key_value() {
+            if height >= cutoff {
+                break;
+            }
+            let waiting = self.headers.get(&hash).is_some_and(|node| {
+                !node.filter_checked
+                    && !node.cf_header_assumed
+                    && limit.keep_unchecked_from.is_some_and(|from| height >= from)
+            });
+            if waiting {
+                break;
+            }
+            self.canonical_hashes.remove(&height);
+            self.headers.remove(&hash);
+        }
+        if self.headers.len() > self.canonical_hashes.len() {
+            let lowest = self.lowest_kept_height();
+            self.headers.retain(|hash, node| {
+                node.height > lowest || self.canonical_hashes.get(&node.height) == Some(hash)
+            });
+            let headers = &self.headers;
+            self.candidate_forks
+                .retain(|fork| headers.contains_key(&fork.hash));
+        }
+    }
+
+    fn lowest_kept_height(&self) -> Height {
+        self.canonical_hashes
+            .first_key_value()
+            .map(|(&height, _)| height)
+            .unwrap_or(self.active_tip.height)
+    }
+
+    /// Number of headers held in memory.
+    pub(crate) fn nodes_in_memory(&self) -> usize {
+        self.headers.len()
     }
 
     fn switch_to_fork(&mut self, new_best: &Tip) -> (Vec<IndexedHeader>, Vec<IndexedHeader>) {
@@ -1090,6 +1166,78 @@ mod tests {
             tree.accept_header(future),
             AcceptHeaderChanges::Accepted { .. }
         ));
+    }
+
+    fn regtest_chain(tree: &mut BlockTree, mut parent: Header, n: u32) -> Header {
+        for _ in 0..n {
+            let child = mine_child(parent, 600, parent.bits);
+            assert!(matches!(
+                tree.accept_header(child),
+                AcceptHeaderChanges::Accepted { .. }
+            ));
+            parent = child;
+        }
+        parent
+    }
+
+    #[test]
+    fn a_limited_tree_keeps_its_depth_and_the_headers_still_waiting_for_filters() {
+        let genesis = genesis_block(Network::Regtest).header;
+        let mut tree = BlockTree::from_genesis(Network::Regtest);
+        tree.limit_headers_in_memory(2500, None);
+        let tip = regtest_chain(&mut tree, genesis, 6000);
+        tree.prune();
+        assert_eq!(tree.height(), 6000);
+        assert!(tree.nodes_in_memory() <= 2501, "{}", tree.nodes_in_memory());
+        assert_eq!(tree.lowest_stored_block_height(), 3500);
+        assert_eq!(tree.header_at_height(3499), None);
+        assert!(tree.header_at_height(3500).is_some());
+        // A retarget-sized window of ancestors, locators and the tip remain.
+        assert_eq!(tree.locators()[0], tip.block_hash());
+        assert_eq!(tree.iter_data().count(), 2501);
+
+        // Headers from the next filter start stay until their filters are checked.
+        let mut tree = BlockTree::from_genesis(Network::Regtest);
+        tree.limit_headers_in_memory(2500, Some(1000));
+        let mut parent = regtest_chain(&mut tree, genesis, 6000);
+        tree.prune();
+        assert_eq!(tree.lowest_stored_block_height(), 1000);
+        // Filters checked up to 3000 (as a rescan from there assumes): the nodes
+        // below the depth go on the next batch.
+        tree.assume_checked_to(3000);
+        parent = regtest_chain(&mut tree, parent, 1);
+        tree.prune();
+        assert_eq!(tree.lowest_stored_block_height(), 3001);
+        assert_eq!(tree.tip_hash(), parent.block_hash());
+
+        // A small depth is raised to one retarget period.
+        let mut tree = BlockTree::from_genesis(Network::Regtest);
+        tree.limit_headers_in_memory(10, None);
+        regtest_chain(&mut tree, genesis, 3000);
+        tree.prune();
+        assert_eq!(tree.lowest_stored_block_height(), 3000 - 2016);
+    }
+
+    #[test]
+    fn a_limited_tree_sweeps_stale_branches_below_its_lowest_header() {
+        let genesis = genesis_block(Network::Regtest).header;
+        let mut tree = BlockTree::from_genesis(Network::Regtest);
+        tree.limit_headers_in_memory(2016, None);
+        let common = regtest_chain(&mut tree, genesis, 10);
+        let mut parent = regtest_chain(&mut tree, common, 1);
+        // A short stale branch at height 11.
+        let stale = mine_child(common, 601, common.bits);
+        assert!(matches!(
+            tree.accept_header(stale),
+            AcceptHeaderChanges::ExtendedFork { .. }
+        ));
+        for _ in 0..2100 {
+            parent = mine_child(parent, 600, parent.bits);
+            tree.accept_header(parent);
+            tree.prune();
+        }
+        assert!(!tree.contains(stale.block_hash()));
+        assert!(tree.candidate_forks.is_empty());
     }
 
     #[test]
