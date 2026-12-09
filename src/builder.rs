@@ -64,6 +64,15 @@ impl Builder {
         self
     }
 
+    /// Bound the events waiting for the client: header and filter requests wait
+    /// while `max_pending` events are unread, and filters are asked for
+    /// `filter_batch` at a time (a mainnet filter is about 20 kB, so a batch of
+    /// 1000 is about 20 MB in flight). Defaults: 10,000 events, 1,000 filters.
+    pub fn event_limits(mut self, max_pending: usize, filter_batch: u32) -> Self {
+        self.config.event_limits = Some((max_pending, filter_batch));
+        self
+    }
+
     /// Only connect to peers in the whitelist. When enabled, the node will not discover
     /// new peers via DNS seeding or addr gossip. A whitelist peer that disconnects or
     /// cannot be reached is tried again after a short delay; the node keeps running

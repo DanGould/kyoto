@@ -522,7 +522,7 @@ impl Chain {
             {
                 in_flight.stop_height
             }
-            _ => last_unchecked_filter + FILTER_BATCH_SIZE,
+            _ => last_unchecked_filter + self.dialog.filter_batch_size().saturating_sub(1),
         }
         .min(self.header_chain.height());
         let stop_hash = self

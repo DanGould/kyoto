@@ -1111,3 +1111,44 @@ async fn inv_fallback_after_burst_mine() {
     requester.shutdown().unwrap();
     rpc.stop().unwrap();
 }
+
+#[tokio::test]
+async fn a_slow_client_holds_the_header_download() {
+    let (bitcoind, socket_addr) = start_bitcoind(true).unwrap();
+    let rpc = &bitcoind.client;
+    let miner = rpc.new_address().unwrap();
+    // More headers than one `headers` message carries.
+    for _ in 0..41 {
+        mine_blocks(rpc, &miner, 50, 0).await;
+    }
+    let best = best_hash(rpc);
+    let host = (IpAddr::V4(*socket_addr.ip()), Some(socket_addr.port()));
+    let (node, client) = bip157::builder::Builder::new(bitcoin::Network::Regtest)
+        .add_peer(host)
+        .headers_only_sync()
+        .event_limits(100, 10)
+        .build();
+    tokio::task::spawn(async move { node.run().await });
+    let Client {
+        requester: _requester,
+        info_rx,
+        warn_rx,
+        event_rx: mut channel,
+    } = client;
+    tokio::task::spawn(async move { print_logs(info_rx, warn_rx).await });
+    // The client reads nothing for a while. The first batch (2000 headers) is
+    // asked for with nothing waiting; the second is held while those wait.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let mut queued = 0usize;
+    while channel.try_recv().is_ok() {
+        queued += 1;
+    }
+    assert!(
+        (1..2050).contains(&queued),
+        "{queued} events waited for the client"
+    );
+    // Reading again lets the download finish.
+    tokio::time::timeout(Duration::from_secs(60), sync_assert(&best, &mut channel))
+        .await
+        .expect("header download did not resume");
+}
