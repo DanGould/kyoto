@@ -4,12 +4,40 @@ use bip324::PacketType;
 use bitcoin::consensus::{deserialize, deserialize_partial};
 use bitcoin::p2p::message::RawNetworkMessage;
 use bitcoin::Network;
-use tokio::io::{AsyncRead, AsyncReadExt};
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 
 use super::error::ReaderError;
 use super::V1Header;
 
 const MAX_MESSAGE_BYTES: u32 = 1024 * 1024 * 32;
+
+/// A connection's read half on which the remote closing the connection is an
+/// error. `AsyncRead` reports end of stream as a read that adds no bytes, and
+/// the BIP 324 packet reader (bip324 0.10) does not return on such a read, so
+/// without this a peer that closed an encrypted connection was noticed only
+/// when a request to it timed out, or at the next ping two minutes later.
+pub(crate) struct EofIsError<R>(pub(crate) R);
+
+impl<R: AsyncRead + Unpin> AsyncRead for EofIsError<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let asked = buf.remaining() > 0;
+        match Pin::new(&mut self.0).poll_read(cx, buf) {
+            Poll::Ready(Ok(())) if asked && buf.filled().len() == before => {
+                Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()))
+            }
+            other => other,
+        }
+    }
+}
 
 pub(crate) enum MessageParser<R: AsyncRead + Send + Sync + Unpin> {
     V2(ProtocolReader<R>),

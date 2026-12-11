@@ -30,7 +30,7 @@ use crate::{
 
 use super::{
     error::PeerError,
-    inbound::MessageParser,
+    inbound::{EofIsError, MessageParser},
     outbound::{MessageGenerator, Transport},
     reader::{Reader, ReaderMessage},
     AddressBook, MainThreadMessage, MessageState, PeerId, PeerMessage, PeerThreadMessage,
@@ -98,7 +98,7 @@ impl Peer {
         let (tx, mut rx) = mpsc::channel(32);
         let reader_tx = tx.clone();
         let (reader, mut writer) = connection.into_split();
-        let reader = BufReader::new(reader);
+        let reader = BufReader::new(EofIsError(reader));
         // If a peer signals for V2 we will use it, otherwise just use plaintext.
         let (mut outbound_messages, mut peer_reader) =
             if self.source.service_flags().has(ServiceFlags::P2P_V2) && !is_proxy_connection {
@@ -578,6 +578,66 @@ mod tests {
         );
         peer.message_state.finish_version_handshake();
         peer
+    }
+
+    #[tokio::test]
+    async fn a_bip324_peer_that_closes_the_connection_ends_it_at_once() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let remote = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, writer) = stream.into_split();
+            let protocol = Protocol::new(
+                Network::Regtest,
+                Role::Responder,
+                None,
+                None,
+                BufReader::new(reader),
+                writer,
+            )
+            .await
+            .unwrap();
+            // The handshake is done; the remote closes the connection.
+            drop(protocol);
+        });
+        let (peer_thread_tx, _peer_thread_rx) = mpsc::channel(8);
+        let (_main_thread_tx, main_thread_rx) = mpsc::channel(8);
+        let (info_tx, _info_rx) = mpsc::channel(8);
+        let (warn_tx, _warn_rx) = mpsc::channel(8);
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let address = AddrV2::Ipv4(std::net::Ipv4Addr::LOCALHOST);
+        // Every timeout far beyond the bound below, so only noticing the
+        // closed connection can end the run in time.
+        let timeouts = PeerTimeoutConfig {
+            response_timeout: Duration::from_secs(600),
+            max_connection_time: Duration::from_secs(600),
+            handshake_timeout: Duration::from_secs(600),
+        };
+        let mut peer = Peer::new(
+            PeerId(1),
+            Record::new_from_addrv2_source(
+                address.clone(),
+                port,
+                ServiceFlags::NETWORK | ServiceFlags::P2P_V2,
+                &address,
+            ),
+            Network::Regtest,
+            BlockType::Witness,
+            RelayPolicy::BlocksOnly,
+            peer_thread_tx,
+            main_thread_rx,
+            Arc::new(Dialog::new(info_tx, warn_tx, event_tx, usize::MAX)),
+            Arc::new(Mutex::new(AddressBook::new())),
+            timeouts,
+            Arc::new(Mutex::new(BroadcastQueue::new())),
+        );
+        let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(5), peer.run(stream, false)).await;
+        remote.await.unwrap();
+        assert!(
+            ended.is_ok(),
+            "the connection outlived the remote closing it"
+        );
     }
 
     async fn get_data(
