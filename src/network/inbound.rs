@@ -22,10 +22,7 @@ impl<R: AsyncRead + Send + Sync + Unpin> MessageParser<R> {
             MessageParser::V2(reader) => {
                 let payload = reader.read().await?;
                 match payload.packet_type() {
-                    PacketType::Genuine => {
-                        let parsed = bip324::serde::deserialize(payload.contents())?;
-                        Ok(Some(parsed))
-                    }
+                    PacketType::Genuine => Ok(Some(decode_v2(payload.contents())?)),
                     PacketType::Decoy => Ok(None),
                 }
             }
@@ -48,5 +45,35 @@ impl<R: AsyncRead + Send + Sync + Unpin> MessageParser<R> {
                 Ok(Some(message.into_payload()))
             }
         }
+    }
+}
+
+fn decode_v2(contents: &[u8]) -> Result<NetworkMessage, ReaderError> {
+    // bip324 0.10's decoder indexes the message type without checking the length: one byte of
+    // short ID, or a zero byte followed by a 12-byte command.
+    match contents {
+        [] | [0, ..] if contents.len() < 13 => Err(ReaderError::InvalidDeserialization),
+        _ => Ok(bip324::serde::deserialize(contents)?),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_v2_contents_are_refused() {
+        for contents in [&[][..], &[0, 4, 0], &[0; 12]] {
+            assert!(
+                matches!(
+                    decode_v2(contents),
+                    Err(ReaderError::InvalidDeserialization)
+                ),
+                "{contents:?}"
+            );
+        }
+        let mut verack = vec![0];
+        verack.extend_from_slice(b"verack\0\0\0\0\0\0");
+        assert!(matches!(decode_v2(&verack), Ok(NetworkMessage::Verack)));
     }
 }
