@@ -39,6 +39,19 @@ impl<R: AsyncRead + Unpin> AsyncRead for EofIsError<R> {
     }
 }
 
+/// Decode the contents of a genuine BIP 324 packet.
+fn decode_v2(contents: &[u8]) -> Result<NetworkMessage, ReaderError> {
+    // bip324's decoder indexes the message type byte, and the twelve bytes of a
+    // type without a short id, without checking the length: a short packet from
+    // the peer would panic the reader.
+    match contents {
+        [] => return Err(ReaderError::InvalidDeserialization),
+        [0, name @ ..] if name.len() < 12 => return Err(ReaderError::InvalidDeserialization),
+        _ => {}
+    }
+    Ok(bip324::serde::deserialize(contents)?)
+}
+
 pub(crate) enum MessageParser<R: AsyncRead + Send + Sync + Unpin> {
     V2(ProtocolReader<R>),
     V1(R, Network),
@@ -50,10 +63,7 @@ impl<R: AsyncRead + Send + Sync + Unpin> MessageParser<R> {
             MessageParser::V2(reader) => {
                 let payload = reader.read().await?;
                 match payload.packet_type() {
-                    PacketType::Genuine => {
-                        let parsed = bip324::serde::deserialize(payload.contents())?;
-                        Ok(Some(parsed))
-                    }
+                    PacketType::Genuine => Ok(Some(decode_v2(payload.contents())?)),
                     PacketType::Decoy => Ok(None),
                 }
             }
@@ -76,5 +86,22 @@ impl<R: AsyncRead + Send + Sync + Unpin> MessageParser<R> {
                 Ok(Some(message.into_payload()))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_v2_packet_too_short_for_its_message_type_is_refused() {
+        // Empty contents, and a long message type cut short.
+        assert!(decode_v2(&[]).is_err());
+        assert!(decode_v2(&[0, 4, 0]).is_err());
+        assert!(decode_v2(&[0; 12]).is_err());
+        // Twelve bytes of message type and no payload: a valid verack.
+        let mut verack = vec![0u8];
+        verack.extend_from_slice(b"verack\0\0\0\0\0\0");
+        assert!(matches!(decode_v2(&verack), Ok(NetworkMessage::Verack)));
     }
 }
