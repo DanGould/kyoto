@@ -440,6 +440,8 @@ impl Filter {
         self.block_hash
     }
 
+    /// Whether the filter may hold any of `scripts`. The filter came from a
+    /// peer, so one that does not decode holds nothing.
     pub fn contains_any<'a>(&'a self, scripts: impl IntoIterator<Item = &'a ScriptBuf>) -> bool {
         element_count_fits(&self.block_filter.content)
             && self
@@ -448,7 +450,7 @@ impl Filter {
                     &self.block_hash,
                     scripts.into_iter().map(|script| script.to_bytes()),
                 )
-                .expect("vec reader is infallible")
+                .unwrap_or(false)
     }
 
     pub fn into_filter(self) -> BlockFilter {
@@ -571,6 +573,15 @@ mod tests {
         contents.extend_from_slice(&[0xab; 8]);
         let block = genesis_block(Network::Regtest);
         let filter = Filter::new(contents, block.block_hash());
+        let script = block.txdata[0].output[0].script_pubkey.clone();
+        assert!(!filter.contains_any([&script]));
+    }
+
+    #[test]
+    fn a_filter_cut_short_matches_nothing() {
+        // Five elements claimed and no set.
+        let block = genesis_block(Network::Regtest);
+        let filter = Filter::new(vec![5], block.block_hash());
         let script = block.txdata[0].output[0].script_pubkey.clone();
         assert!(!filter.contains_any([&script]));
     }
