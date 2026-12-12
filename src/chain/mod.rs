@@ -399,17 +399,13 @@ pub(crate) struct FilterCheck {
     pub(crate) was_last_in_batch: bool,
 }
 
-/// BIP 158's false-positive range parameter M for basic filters.
-const FILTER_M: u64 = 784_931;
-
-/// Whether a basic filter's element count N leaves N * M within 64 bits.
-/// rust-bitcoin's matcher multiplies the two unchecked, so a filter claiming
-/// more elements panics in a build with overflow checks and gives an arbitrary
-/// answer without them. No block has that many elements, so such a filter is
-/// malformed and matches nothing.
+/// Whether a basic filter's element count is below 2^32, as BIP 158 requires.
+/// rust-bitcoin's matcher multiplies the count by M (784,931) unchecked, so a
+/// larger count panics in a build with overflow checks and gives an arbitrary
+/// answer without them; it must not reach the matcher.
 pub(crate) fn element_count_fits(filter: &[u8]) -> bool {
     bitcoin::consensus::deserialize_partial::<bitcoin::VarInt>(filter)
-        .map_or(true, |(n, _)| n.0.checked_mul(FILTER_M).is_some())
+        .map_or(true, |(n, _)| n.0 < 1 << 32)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -440,17 +436,18 @@ impl Filter {
         self.block_hash
     }
 
-    /// Whether the filter may hold any of `scripts`. The filter came from a
-    /// peer, so one that does not decode holds nothing.
+    /// Whether the filter may hold any of `scripts`. A filter that cannot be
+    /// read counts as a match, so the block is fetched and checked rather than
+    /// skipped: a miss can hide a transaction, a false match costs one block.
     pub fn contains_any<'a>(&'a self, scripts: impl IntoIterator<Item = &'a ScriptBuf>) -> bool {
-        element_count_fits(&self.block_filter.content)
-            && self
+        !element_count_fits(&self.block_filter.content)
+            || self
                 .block_filter
                 .match_any(
                     &self.block_hash,
                     scripts.into_iter().map(|script| script.to_bytes()),
                 )
-                .unwrap_or(false)
+                .unwrap_or(true)
     }
 
     pub fn into_filter(self) -> BlockFilter {
@@ -567,22 +564,24 @@ mod tests {
     }
 
     #[test]
-    fn a_filter_whose_element_count_overflows_matches_nothing() {
-        // A leading varint of 2^64 - 1 elements, then a few bytes of set.
-        let mut contents = vec![0xff; 9];
-        contents.extend_from_slice(&[0xab; 8]);
+    fn a_filter_whose_element_count_is_out_of_range_matches() {
         let block = genesis_block(Network::Regtest);
-        let filter = Filter::new(contents, block.block_hash());
         let script = block.txdata[0].output[0].script_pubkey.clone();
-        assert!(!filter.contains_any([&script]));
+        // CompactSize counts of 2^32 (the first BIP 158 forbids) and 2^64 - 1, then a few bytes of set.
+        for count in [&[0xff, 0, 0, 0, 0, 1, 0, 0, 0][..], &[0xff; 9]] {
+            let mut contents = count.to_vec();
+            contents.extend_from_slice(&[0xab; 8]);
+            let filter = Filter::new(contents, block.block_hash());
+            assert!(filter.contains_any([&script]));
+        }
     }
 
     #[test]
-    fn a_filter_cut_short_matches_nothing() {
+    fn a_filter_cut_short_matches() {
         // Five elements claimed and no set.
         let block = genesis_block(Network::Regtest);
         let filter = Filter::new(vec![5], block.block_hash());
         let script = block.txdata[0].output[0].script_pubkey.clone();
-        assert!(!filter.contains_any([&script]));
+        assert!(filter.contains_any([&script]));
     }
 }
