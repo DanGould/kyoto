@@ -11,7 +11,7 @@ pub(crate) mod graph;
 
 use std::collections::VecDeque;
 
-use bitcoin::consensus::encode::deserialize_hex;
+use bitcoin::consensus::encode::{deserialize_hex, deserialize_partial, VarInt};
 use bitcoin::constants::{genesis_block, SUBSIDY_HALVING_INTERVAL};
 use bitcoin::hashes::{sha256d, Hash};
 use bitcoin::Amount;
@@ -362,13 +362,21 @@ impl Filter {
         self.block_hash
     }
 
+    /// A filter that is not well formed counts as a match, so the block is fetched and checked
+    /// directly rather than skipped.
     pub fn contains_any<'a>(&'a self, scripts: impl IntoIterator<Item = &'a ScriptBuf>) -> bool {
+        // BIP 158 requires fewer than 2^32 elements. rust-bitcoin multiplies the count by M
+        // without an overflow check, so a larger count must not reach the matcher.
+        match deserialize_partial::<VarInt>(&self.block_filter.content) {
+            Ok((count, _)) if count.0 < 1 << 32 => {}
+            _ => return true,
+        }
         self.block_filter
             .match_any(
                 &self.block_hash,
                 scripts.into_iter().map(|script| script.to_bytes()),
             )
-            .expect("vec reader is infallible")
+            .unwrap_or(true)
     }
 
     pub fn into_filter(self) -> BlockFilter {
@@ -482,5 +490,17 @@ mod tests {
         assert_eq!(fourth_subsidy, Amount::from_btc(6.25).unwrap());
         let now = block_subsidy(902_000);
         assert_eq!(now, Amount::from_btc(3.125).unwrap());
+    }
+
+    #[test]
+    fn filter_with_out_of_range_count_matches() {
+        let script = ScriptBuf::from_bytes(vec![0x51]);
+        // CompactSize counts of 2^32 (the first BIP 158 forbids) and u64::MAX, then a coded zero.
+        for count in [&[0xff, 0, 0, 0, 0, 1, 0, 0, 0][..], &[0xff; 9]] {
+            let mut contents = count.to_vec();
+            contents.extend_from_slice(&[0, 0, 0]);
+            let filter = Filter::new(contents, BlockHash::all_zeros());
+            assert!(filter.contains_any([&script]));
+        }
     }
 }
