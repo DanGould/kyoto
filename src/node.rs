@@ -97,9 +97,10 @@ fn filter_holds_outputs(block: &Block, block_hash: &BlockHash, filter: &[u8]) ->
     if scripts.is_empty() {
         return true;
     }
-    BlockFilter::new(filter)
-        .match_all(block_hash, scripts.iter().map(|s| s.as_slice()))
-        .unwrap_or(false)
+    crate::chain::element_count_fits(filter)
+        && BlockFilter::new(filter)
+            .match_all(block_hash, scripts.iter().map(|s| s.as_slice()))
+            .unwrap_or(false)
 }
 
 type PeerRequirement = usize;
@@ -1226,6 +1227,14 @@ mod tests {
         assert!(super::serves_filters(ServiceFlags::NETWORK_LIMITED | cf));
         assert!(!super::serves_filters(ServiceFlags::NETWORK));
         assert!(!super::serves_filters(cf));
+    }
+
+    #[test]
+    fn a_filter_whose_element_count_overflows_holds_no_output() {
+        let block = genesis_block(Network::Regtest);
+        let mut filter = vec![0xff; 9];
+        filter.extend_from_slice(&[0xab; 8]);
+        assert!(!filter_holds_outputs(&block, &block.block_hash(), &filter));
     }
 
     #[test]
