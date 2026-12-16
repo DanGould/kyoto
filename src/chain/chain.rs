@@ -1611,7 +1611,7 @@ mod tests {
         assert_ne!(d, f);
         let g = NetGroup::of(&AddrV2::TorV3([1; 32]));
         let h = NetGroup::of(&AddrV2::TorV3([2; 32]));
-        assert_ne!(g, h);
+        assert_eq!(g, h);
     }
 
     #[test]

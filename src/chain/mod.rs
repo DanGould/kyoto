@@ -209,10 +209,11 @@ pub(crate) struct FilterCommitment {
 }
 
 /// The part of a peer's address that places it with its neighbours: the /16
-/// of an IPv4 address, the /32 of an IPv6 address, the whole address for
-/// anything else. Two peers in one group are likely one operator, so a
-/// quorum that must span groups is not met by two addresses in one data
-/// centre.
+/// of an IPv4 address, the /32 of an IPv6 address, one group for every onion
+/// address, and the whole address for anything else. Onion addresses cost an
+/// attacker nothing, so any number of them may be one operator. Two peers in
+/// one group are likely one operator, so a quorum that must span groups is
+/// not met by two addresses in one data centre.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct NetGroup(Vec<u8>);
 
@@ -222,7 +223,7 @@ impl NetGroup {
             AddrV2::Ipv4(ip) => NetGroup(ip.octets()[..2].to_vec()),
             AddrV2::Ipv6(ip) => NetGroup(ip.octets()[..4].to_vec()),
             AddrV2::TorV2(b) => NetGroup(b.to_vec()),
-            AddrV2::TorV3(b) => NetGroup(b.to_vec()),
+            AddrV2::TorV3(_) => NetGroup(vec![3]),
             AddrV2::I2p(b) => NetGroup(b.to_vec()),
             AddrV2::Cjdns(ip) => NetGroup(ip.octets().to_vec()),
             AddrV2::Unknown(id, b) => {
