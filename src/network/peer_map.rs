@@ -463,6 +463,31 @@ impl PeerMap {
         None
     }
 
+    // The peer for the gossip connection: the next one the configuration or the address book
+    // offers, or, when the node is restricted to its configured peers and all of them are
+    // connected already, one of those again. A second connection to a configured peer is what
+    // such a node has; without this the gossip connection would wait forever.
+    pub async fn gossip_peer(&mut self) -> Option<Record> {
+        if let Some(record) = self.next_peer().await {
+            return Some(record);
+        }
+        if !self.whitelist_only {
+            return None;
+        }
+        let mut rng = StdRng::from_entropy();
+        self.trusted
+            .iter()
+            .filter_map(|t| match &t.address {
+                TrustedPeerInner::Addr(addr) => Some((addr.clone(), t)),
+                TrustedPeerInner::Hostname(_) => None,
+            })
+            .choose(&mut rng)
+            .map(|(addr, t)| {
+                let port = t.port.unwrap_or(default_port_from_network(&self.network));
+                Record::new_configured(addr, port, t.known_services)
+            })
+    }
+
     // We tried this peer and successfully connected.
     fn record(&self, nonce: PeerId) -> Option<&Record> {
         if let Some(peer) = self.map.get(&nonce) {
@@ -601,6 +626,16 @@ mod tests {
         // The first call after the delay requeues, the next one offers it again.
         assert!(map.next_peer().await.is_none());
         let again = map.next_peer().await.expect("the trusted peer again");
+        assert_eq!(again.network_addr(), first.network_addr());
+    }
+
+    #[tokio::test]
+    async fn the_gossip_connection_reuses_a_configured_peer_when_restricted_to_them() {
+        let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 18444));
+        let mut map = peer_map(vec![TrustedPeer::from_socket_addr(addr)], true);
+        let first = map.next_peer().await.expect("the configured peer");
+        assert!(map.next_peer().await.is_none(), "the list is consumed");
+        let again = map.gossip_peer().await.expect("the configured peer again");
         assert_eq!(again.network_addr(), first.network_addr());
     }
 
