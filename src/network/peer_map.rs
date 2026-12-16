@@ -275,6 +275,7 @@ impl PeerMap {
             self.timeout_config,
             Arc::clone(&self.tx_queue),
         );
+        let offer_v2 = self.connector.offers_bip324(&addr);
         let connection = self
             .connector
             .connect(addr, port, self.timeout_config.handshake_timeout)
@@ -287,8 +288,7 @@ impl PeerMap {
                 return Err(e);
             }
         };
-        let is_proxy = self.connector.is_proxy();
-        let handle = tokio::spawn(async move { peer.run(connection, is_proxy).await });
+        let handle = tokio::spawn(async move { peer.run(connection, offer_v2).await });
         Ok((
             self.current_id,
             ManagedPeer {

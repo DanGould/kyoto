@@ -96,11 +96,7 @@ impl Peer {
         }
     }
 
-    pub async fn run(
-        &mut self,
-        connection: TcpStream,
-        is_proxy_connection: bool,
-    ) -> Result<(), PeerError> {
+    pub async fn run(&mut self, connection: TcpStream, offer_v2: bool) -> Result<(), PeerError> {
         let start_time = Instant::now();
         let (tx, mut rx) = mpsc::channel(32);
         let reader_tx = tx.clone();
@@ -108,7 +104,7 @@ impl Peer {
         let reader = BufReader::new(EofIsError(reader));
         // If a peer signals for V2 we will use it, otherwise just use plaintext.
         let (mut outbound_messages, mut peer_reader) =
-            if self.source.service_flags().has(ServiceFlags::P2P_V2) && !is_proxy_connection {
+            if self.source.service_flags().has(ServiceFlags::P2P_V2) && offer_v2 {
                 let handshake_result =
                     tokio::time::timeout(V2_HANDSHAKE_TIMEOUT, self.try_handshake(writer, reader))
                         .await
@@ -660,7 +656,7 @@ mod tests {
             Arc::new(Mutex::new(BroadcastQueue::new())),
         );
         let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        let ended = tokio::time::timeout(Duration::from_secs(5), peer.run(stream, false)).await;
+        let ended = tokio::time::timeout(Duration::from_secs(5), peer.run(stream, true)).await;
         remote.await.unwrap();
         assert!(
             ended.is_ok(),
