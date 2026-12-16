@@ -184,8 +184,16 @@ impl ConnectionType {
         }
     }
 
-    fn is_proxy(&self) -> bool {
-        matches!(self, ConnectionType::Socks5Proxy(_))
+    /// Whether a peer at `addr` that signals BIP 324 is offered it: always
+    /// when connected directly, and through a proxy only when the proxy was
+    /// configured for it and the peer is not an onion service.
+    fn offers_bip324(&self, addr: &AddrV2) -> bool {
+        match self {
+            ConnectionType::ClearNet => true,
+            ConnectionType::Socks5Proxy(proxy) => {
+                proxy.1 && matches!(addr, AddrV2::Ipv4(_) | AddrV2::Ipv6(_))
+            }
+        }
     }
 }
 
@@ -632,6 +640,28 @@ mod tests {
             let source = AddrV2::Ipv4(Ipv4Addr::new(10 + source, 0, 0, 1));
             book.add_gossiped(std::iter::once(message), &source);
         }
+    }
+
+    #[test]
+    fn bip324_through_a_proxy_only_when_asked_and_never_to_onions() {
+        use std::net::{Ipv6Addr, SocketAddr};
+
+        use super::ConnectionType;
+        use crate::Socks5Proxy;
+
+        let v4 = AddrV2::Ipv4(Ipv4Addr::new(203, 0, 113, 7));
+        let v6 = AddrV2::Ipv6(Ipv6Addr::LOCALHOST);
+        let onion = AddrV2::TorV3([7; 32]);
+        let at = SocketAddr::from(([127, 0, 0, 1], 9050));
+        let plain = ConnectionType::Socks5Proxy(Socks5Proxy::new(at));
+        let v2 = ConnectionType::Socks5Proxy(Socks5Proxy::new(at).with_bip324());
+
+        assert!(ConnectionType::ClearNet.offers_bip324(&v4));
+        assert!(!plain.offers_bip324(&v4));
+        assert!(!plain.offers_bip324(&v6));
+        assert!(v2.offers_bip324(&v4));
+        assert!(v2.offers_bip324(&v6));
+        assert!(!v2.offers_bip324(&onion));
     }
 
     #[test]

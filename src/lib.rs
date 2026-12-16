@@ -357,27 +357,37 @@ impl From<SocketAddrV6> for TrustedPeer {
 }
 
 /// Route network traffic through a Socks5 proxy, typically used by a Tor daemon.
+///
+/// Peers reached through the proxy are spoken to in plaintext (v1) unless
+/// [`Socks5Proxy::with_bip324`] is set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Socks5Proxy(SocketAddr);
+pub struct Socks5Proxy(SocketAddr, bool);
 
 impl Socks5Proxy {
     /// Define a non-standard Socks5 proxy to connect to.
     pub fn new(socket_addr: impl Into<SocketAddr>) -> Self {
-        Self(socket_addr.into())
+        Self(socket_addr.into(), false)
     }
 
     /// Connect to the default local Socks5 proxy hosted at `127.0.0.1:9050`.
     pub const fn local() -> Self {
-        Socks5Proxy(SocketAddr::new(
-            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
-            9050,
-        ))
+        Socks5Proxy(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 9050),
+            false,
+        )
+    }
+
+    /// Offer BIP 324 to IPv4 and IPv6 peers reached through the proxy, as
+    /// to peers reached directly. Onion peers stay on v1: their circuit is
+    /// already authenticated and encrypted end to end.
+    pub const fn with_bip324(self) -> Self {
+        Socks5Proxy(self.0, true)
     }
 }
 
 impl From<SocketAddr> for Socks5Proxy {
     fn from(value: SocketAddr) -> Self {
-        Self(value)
+        Self::new(value)
     }
 }
 
