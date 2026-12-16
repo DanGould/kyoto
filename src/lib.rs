@@ -405,6 +405,7 @@ struct Config {
     block_type: BlockType,
     headers_only_sync: bool,
     max_event_queue_size: usize,
+    filter_batch_size: u32,
 }
 
 impl Default for Config {
@@ -420,6 +421,7 @@ impl Default for Config {
             block_type: BlockType::default(),
             headers_only_sync: Default::default(),
             max_event_queue_size: DEFAULT_EVENT_QUEUE_SIZE,
+            filter_batch_size: chain::chain::MAX_FILTER_BATCH_SIZE,
         }
     }
 }
@@ -497,9 +499,9 @@ impl Dialog {
     // If the events in a channel exceed a certain capacity, we temporarily stop fetching filters to
     // avoid OOM on limited systems. `Info` and `Warning` messages have a maximum channel size
     // before messages are dropped, so this does not apply.
-    fn can_fit_filter_batch(&self) -> bool {
+    fn can_fit_filter_batch(&self, batch_size: u32) -> bool {
         self.pending_event_bytes.load(Ordering::Relaxed)
-            + (chain::chain::FILTER_BATCH_SIZE as usize) * FILTER_TYPICAL_SIZE
+            + (batch_size as usize) * FILTER_TYPICAL_SIZE
             < self.max_event_queue_size
     }
 

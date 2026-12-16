@@ -17,7 +17,8 @@ use crate::{chain::BlockHeaderChanges, messages::Event, Dialog, Info};
 use crate::{FilterType, IndexedFilter};
 
 const CF_HEADER_BATCH_SIZE: u32 = 1_999;
-pub(crate) const FILTER_BATCH_SIZE: u32 = 999;
+/// The most filters one `getcfilters` may ask for (BIP 157).
+pub(crate) const MAX_FILTER_BATCH_SIZE: u32 = 1000;
 
 #[derive(Debug)]
 pub(crate) struct Chain {
@@ -26,6 +27,7 @@ pub(crate) struct Chain {
     network: Network,
     dialog: Arc<Dialog>,
     filter_type: FilterType,
+    filter_batch_size: u32,
 }
 
 impl Chain {
@@ -46,7 +48,17 @@ impl Chain {
             network,
             dialog,
             filter_type,
+            filter_batch_size: MAX_FILTER_BATCH_SIZE,
         }
+    }
+
+    // How many filters each `getcfilters` asks for, between one and the most BIP 157 allows.
+    pub(crate) fn set_filter_batch_size(&mut self, size: u32) {
+        self.filter_batch_size = size.clamp(1, MAX_FILTER_BATCH_SIZE);
+    }
+
+    pub(crate) fn filter_batch_size(&self) -> u32 {
+        self.filter_batch_size
     }
 
     // The last ten heights and headers in the chain
@@ -369,7 +381,7 @@ impl Chain {
             {
                 in_flight.stop_height
             }
-            _ => last_unchecked_filter + FILTER_BATCH_SIZE,
+            _ => last_unchecked_filter + (self.filter_batch_size - 1),
         }
         .min(self.header_chain.height());
         let stop_hash = self
@@ -582,6 +594,26 @@ mod tests {
             CFHeaderChanges::Extended
         );
         assert!(chain.is_cf_headers_synced());
+    }
+
+    #[test]
+    fn a_filter_request_asks_for_the_configured_batch() {
+        let scenario = load_scenario();
+        let mut chain = new_regtest(base_block(), 1);
+        chain.set_filter_batch_size(2);
+        chain.sync_chain(scenario.most_work_headers()).unwrap();
+        let request = chain.next_cf_header_message();
+        let headers = CFHeaders {
+            filter_type: 0,
+            stop_hash: request.stop_hash,
+            previous_filter_header: scenario.prev_header(),
+            filter_hashes: scenario.n_most_work_filter_hashes(5),
+        };
+        chain.sync_cf_headers(1.into(), headers).unwrap();
+        assert!(chain.is_cf_headers_synced());
+        let request = chain.next_filter_message();
+        let stop_height = chain.header_chain.height_of_hash(request.stop_hash);
+        assert_eq!(stop_height, Some(request.start_height + 1));
     }
 
     #[test]
