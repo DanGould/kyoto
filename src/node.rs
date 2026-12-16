@@ -68,6 +68,8 @@ pub struct Node {
     peer_thread_rx: Receiver<PeerThreadMessage>,
     headers_only_sync: bool,
     filter_downloads: FilterDownloads,
+    // A peer whose next `getheaders` waits for the client to read its events.
+    held_header_request: Option<PeerId>,
 }
 
 impl Node {
@@ -133,6 +135,7 @@ impl Node {
                 peer_thread_rx,
                 headers_only_sync,
                 filter_downloads: Default::default(),
+                held_header_request: None,
             },
             client,
         )
@@ -392,8 +395,22 @@ impl Node {
     // Try to continue with the syncing process
     fn advance_state(&mut self, last_block: &mut LastBlockMonitor) {
         match self.state {
-            // This state is updated upon receiving new block headers
-            NodeState::Behind => (),
+            // This state is updated upon receiving new block headers, and by the
+            // client reading enough events for a held header request to go out.
+            NodeState::Behind => {
+                if let Some(peer) = self.held_header_request {
+                    if self.dialog.can_take_header_batch() {
+                        self.held_header_request = None;
+                        let headers = GetHeadersMessage {
+                            version: WTXID_VERSION,
+                            locator_hashes: self.chain.header_chain.locators(),
+                            stop_hash: BlockHash::all_zeros(),
+                        };
+                        self.peer_map
+                            .send_message(peer, MainThreadMessage::GetHeaders(headers));
+                    }
+                }
+            }
             NodeState::HeadersSynced => {
                 if self.headers_only_sync {
                     self.state = NodeState::FiltersSynced;
@@ -596,7 +613,13 @@ impl Node {
                 return Some(MainThreadMessage::Disconnect);
             }
         }
-        self.next_stateful_message()
+        match self.next_stateful_message() {
+            Some(MainThreadMessage::GetHeaders(_)) if !self.dialog.can_take_header_batch() => {
+                self.held_header_request = Some(peer_id);
+                None
+            }
+            next => next,
+        }
     }
 
     // Compact filter headers may result in a number of outcomes, including the need to audit filters.
@@ -775,6 +798,7 @@ mod tests {
     };
 
     use std::net::{Ipv4Addr, SocketAddr};
+    use std::sync::atomic::Ordering;
 
     use super::*;
     use crate::builder::Builder;
@@ -906,5 +930,29 @@ mod tests {
         node.dispatch().await.unwrap();
         node.dispatch().await.unwrap();
         assert_eq!(count(&mut client), 2);
+    }
+
+    #[tokio::test]
+    async fn a_slow_client_holds_the_header_download() {
+        let (mut node, _client) = Builder::new(Network::Regtest).build();
+        let headers = regtest_headers(4);
+        // The client has read nothing and the budget is spent.
+        node.dialog
+            .pending_event_bytes
+            .store(node.dialog.max_event_queue_size, Ordering::Relaxed);
+        let next = node.handle_headers(PeerId(1), headers[..2].to_vec()).await;
+        assert!(next.is_none(), "{next:?}");
+        assert_eq!(node.held_header_request, Some(PeerId(1)));
+        // Still behind on events: the request stays held.
+        let mut last_block = LastBlockMonitor::new();
+        node.advance_state(&mut last_block);
+        assert_eq!(node.held_header_request, Some(PeerId(1)));
+        // The client catches up and the request goes out.
+        node.dialog.pending_event_bytes.store(0, Ordering::Relaxed);
+        node.advance_state(&mut last_block);
+        assert_eq!(node.held_header_request, None);
+        // With room in the budget the next request is not held.
+        let next = node.handle_headers(PeerId(1), headers[2..].to_vec()).await;
+        assert!(matches!(next, Some(MainThreadMessage::GetHeaders(_))));
     }
 }
