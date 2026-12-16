@@ -181,7 +181,7 @@ impl Node {
                                     }
                                     match response {
                                         Some(response) => {
-                                            self.peer_map.send_message(peer_thread.nonce, response);
+                                            self.send_after_headers(peer_thread.nonce, response);
                                         }
                                         None => continue,
                                     }
@@ -473,6 +473,17 @@ impl Node {
         ))
     }
 
+    // Filter headers are agreed on by a quorum of peers, so every peer is asked
+    // for them, not only the one whose headers brought the chain to its tip.
+    fn send_after_headers(&self, nonce: PeerId, response: MainThreadMessage) {
+        match response {
+            MainThreadMessage::GetFilterHeaders(_) => {
+                self.peer_map.broadcast(response);
+            }
+            response => self.peer_map.send_message(nonce, response),
+        }
+    }
+
     // We accepted a handshake with a peer but we may disconnect if they do not support CBF
     async fn handle_version(
         &mut self,
@@ -739,5 +750,34 @@ impl Node {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bitcoin::p2p::message_filter::GetCFHeaders;
+
+    use super::*;
+    use crate::builder::Builder;
+
+    #[tokio::test]
+    async fn every_peer_is_asked_for_filter_headers_after_new_headers() {
+        let (mut node, _client) = Builder::new(Network::Regtest).required_peers(2).build();
+        let mut first = node.peer_map.add_test_peer(PeerId(1));
+        let mut second = node.peer_map.add_test_peer(PeerId(2));
+        let request = GetCFHeaders {
+            filter_type: 0,
+            start_height: 1,
+            stop_hash: BlockHash::all_zeros(),
+        };
+        node.send_after_headers(PeerId(1), MainThreadMessage::GetFilterHeaders(request));
+        assert!(matches!(
+            first.try_recv(),
+            Ok(MainThreadMessage::GetFilterHeaders(_))
+        ));
+        assert!(matches!(
+            second.try_recv(),
+            Ok(MainThreadMessage::GetFilterHeaders(_))
+        ));
     }
 }

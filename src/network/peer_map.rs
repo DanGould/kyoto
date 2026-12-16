@@ -278,6 +278,29 @@ impl PeerMap {
             .collect()
     }
 
+    // A connected peer whose messages from the node arrive on the returned receiver.
+    #[cfg(test)]
+    pub(crate) fn add_test_peer(&mut self, nonce: PeerId) -> Receiver<MainThreadMessage> {
+        let (main_thread_tx, main_thread_rx) = mpsc::channel(8);
+        let address = AddrV2::Ipv4(std::net::Ipv4Addr::LOCALHOST);
+        let record = Record::new_from_addrv2_source(
+            address.clone(),
+            default_port_from_network(&self.network),
+            ServiceFlags::COMPACT_FILTERS,
+            &address,
+        );
+        self.map.insert(
+            nonce,
+            ManagedPeer {
+                record,
+                broadcast_min: FeeRate::BROADCAST_MIN,
+                main_thread_tx,
+                handle: tokio::spawn(std::future::pending()),
+            },
+        );
+        main_thread_rx
+    }
+
     // Send a message to the specified peer
     pub fn send_message(&self, nonce: PeerId, message: MainThreadMessage) {
         if let Some(peer) = self.map.get(&nonce) {
