@@ -336,10 +336,6 @@ impl Node {
         let required = self.next_required_peers();
         // Find more peers when lower than the desired threshold.
         if live < required {
-            self.dialog.send_warning(Warning::NeedConnections {
-                connected: live,
-                required,
-            });
             // With a whitelist only, an exhausted list is a wait, not an end:
             // the trusted peers are tried again after a delay. With nothing
             // configured there is nothing to wait for.
@@ -350,6 +346,12 @@ impl Node {
                 }
                 None => return Err(NodeError::NoReachablePeers),
             };
+            // One warning per connection attempt: this runs on every pass of
+            // the node's loop, far more often than trusted peers are retried.
+            self.dialog.send_warning(Warning::NeedConnections {
+                connected: live,
+                required,
+            });
             if self.peer_map.dispatch(address).await.is_err() {
                 self.dialog.send_warning(Warning::ConnectionFailed(
                     ConnectionFailure::CouldNotConnect,
@@ -772,8 +774,11 @@ mod tests {
         block::Version, constants::genesis_block, p2p::message_filter::GetCFHeaders, TxMerkleNode,
     };
 
+    use std::net::{Ipv4Addr, SocketAddr};
+
     use super::*;
     use crate::builder::Builder;
+    use crate::{network::peer_map::TRUSTED_RETRY, TrustedPeer};
 
     // Regtest headers on top of genesis, each with a valid proof of work.
     fn regtest_headers(count: usize) -> Vec<Header> {
@@ -855,5 +860,51 @@ mod tests {
                 "{warning:?}"
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_node_warns_once_per_dial_while_it_waits_to_retry() {
+        // A loopback port nobody listens on: the one trusted peer is refused.
+        let port = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let (mut node, mut client) = Builder::new(Network::Regtest)
+            .add_peer(TrustedPeer::from_socket_addr(SocketAddr::from((
+                Ipv4Addr::LOCALHOST,
+                port,
+            ))))
+            .whitelist_only()
+            .build();
+        let mut warned = 0;
+        let mut count = |client: &mut crate::Client| {
+            while let Ok(warning) = client.warn_rx.try_recv() {
+                if matches!(warning, Warning::NeedConnections { .. }) {
+                    warned += 1;
+                }
+            }
+            warned
+        };
+        node.dispatch().await.unwrap();
+        // The refusal ends the peer's task; the clock stays where it is.
+        for _ in 0..10_000 {
+            if node.peer_map.live() == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(node.peer_map.live(), 0, "the refused peer is not live");
+        // Many passes of the node's loop before the retry is due: no new dial.
+        for _ in 0..100 {
+            node.dispatch().await.unwrap();
+        }
+        assert_eq!(count(&mut client), 1);
+        // Once the retry is due, the first pass puts the peer back and the
+        // next one dials it again.
+        tokio::time::advance(TRUSTED_RETRY + Duration::from_millis(1)).await;
+        node.dispatch().await.unwrap();
+        node.dispatch().await.unwrap();
+        assert_eq!(count(&mut client), 2);
     }
 }

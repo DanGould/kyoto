@@ -87,7 +87,7 @@ enum GossipSubscriptionStatus {
 }
 
 /// How long a disconnected or unreachable trusted peer waits before it is tried again.
-const TRUSTED_RETRY: Duration = Duration::from_secs(5);
+pub(crate) const TRUSTED_RETRY: Duration = Duration::from_secs(5);
 
 // The `PeerMap` manages connections with peers, adds and bans peers, and manages the peer database
 #[derive(Debug)]
