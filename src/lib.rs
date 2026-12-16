@@ -496,13 +496,18 @@ impl Dialog {
 
     // If the events in a channel exceed a certain capacity, we temporarily stop fetching filters to
     // avoid OOM on limited systems. `Info` and `Warning` messages have a maximum channel size
-    // before messages are dropped, so this does not apply. We allow going over this budget in the
-    // case of header chain changes, which are important to process and do not consume high amounts
-    // of memory.
+    // before messages are dropped, so this does not apply.
     fn can_fit_filter_batch(&self) -> bool {
         self.pending_event_bytes.load(Ordering::Relaxed)
             + (chain::chain::FILTER_BATCH_SIZE as usize) * FILTER_TYPICAL_SIZE
             < self.max_event_queue_size
+    }
+
+    // The next batch of headers is asked for only while the client keeps up. A header download
+    // from far behind is one event per header, and with the client slower than the peer they
+    // would pile up without bound. One batch may go over the budget by up to its size.
+    fn can_take_header_batch(&self) -> bool {
+        self.pending_event_bytes.load(Ordering::Relaxed) < self.max_event_queue_size
     }
 }
 
