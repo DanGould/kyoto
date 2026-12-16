@@ -85,6 +85,7 @@ impl Node {
             block_type,
             headers_only_sync,
             max_event_queue_size,
+            filter_batch_size,
         } = config;
         // Set up a communication channel between the node and client
         let (info_tx, info_rx) = mpsc::channel::<Info>(32);
@@ -116,13 +117,14 @@ impl Node {
         );
         // Build the chain
         let chain_state = chain_state.unwrap_or(ChainState::Snapshot(Snapshot::genesis(network)));
-        let chain = Chain::new(
+        let mut chain = Chain::new(
             network,
             chain_state,
             Arc::clone(&dialog),
             required_peers,
             filter_type,
         );
+        chain.set_filter_batch_size(filter_batch_size);
         (
             Self {
                 state,
@@ -480,7 +482,10 @@ impl Node {
     }
 
     fn next_filter_request(&mut self) -> Option<MainThreadMessage> {
-        if !self.dialog.can_fit_filter_batch() {
+        if !self
+            .dialog
+            .can_fit_filter_batch(self.chain.filter_batch_size())
+        {
             self.filter_downloads = FilterDownloads::Paused;
             return None;
         }

@@ -166,6 +166,16 @@ impl Builder {
         self
     }
 
+    /// Set how many compact block filters are asked for in one request. A smaller batch
+    /// holds fewer filters in memory at a time, at the cost of more round trips. A mainnet
+    /// filter is about 20 kB.
+    ///
+    /// The size will be clamped between 1 and 1000, the most BIP 157 allows. The default is 1000.
+    pub fn filter_batch_size(mut self, filters: u32) -> Self {
+        self.config.filter_batch_size = filters;
+        self
+    }
+
     /// Consume the node builder and receive a [`Node`] and [`Client`].
     pub fn build(mut self) -> (Node, Client) {
         Node::new(self.network, core::mem::take(&mut self.config))
